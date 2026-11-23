@@ -73,6 +73,24 @@ def test_validate_code_language_java_correct():
     assert app.validate_code_language(code, "java") is True
 
 
+def test_validate_code_language_java_system_out_print_not_rejected():
+    code = "public class Main { public static void main(String[] a){ System.out.print(1); } }"
+    assert app.validate_code_language(code, "java") is True
+    # Bare Python print() inside Java-Requested output should still fail.
+    bad_java = "public class Main {}\nprint(' actually python ')"
+    assert app.validate_code_language(bad_java, "java") is False
+
+
+def test_validate_code_language_c_typedef_and_cpp_guards_not_rejected():
+    c_code = '#include <stdio.h>\ntypedef struct Node { int x; } Node;\nint main(){ printf("ok"); return 0; }'
+    cpp_code = '#ifndef UTIL_H\n#define UTIL_H\n#include <iostream>\nint main(){ std::cout << "ok"; return 0; }\n#endif'
+    assert app.validate_code_language(c_code, "c") is True
+    assert app.validate_code_language(cpp_code, "cpp") is True
+    # Actual Python def inside C code should still be rejected.
+    mixed = '#include <stdio.h>\ndef helper(x):\n    return x\nint main(){ printf("no"); }'
+    assert app.validate_code_language(mixed, "c") is False
+
+
 def test_validate_code_language_unknown_skips():
     assert app.validate_code_language("fn main() {}", "rust") is True
 

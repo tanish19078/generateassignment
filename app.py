@@ -370,6 +370,15 @@ LANGUAGE_MARKERS = {
 }
 
 
+def _marker_matches(marker, code, is_negative=False):
+    """Match a language marker against `code`, avoiding substring false positives on negatives."""
+    if is_negative and marker == 'def ':
+        return bool(re.search(r'(?<!\w)def\s+[A-Za-z_]\w*\s*\(', code))
+    if is_negative and marker == 'print(':
+        return bool(re.search(r'(?<![.\w])print\s*\(', code))
+    return marker in code
+
+
 def validate_code_language(code, target_language):
     """Heuristic check that `code` appears to be written in `target_language`.
 
@@ -384,8 +393,8 @@ def validate_code_language(code, target_language):
     if not markers:
         return True  # Unknown language — cannot validate, accept.
 
-    has_positive = any(m in code for m in markers['positive'])
-    has_negative = any(m in code for m in markers['negative'])
+    has_positive = any(_marker_matches(m, code, is_negative=False) for m in markers['positive'])
+    has_negative = any(_marker_matches(m, code, is_negative=True) for m in markers['negative'])
     return has_positive and not has_negative
 
 
