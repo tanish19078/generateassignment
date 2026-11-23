@@ -9,11 +9,16 @@ from PIL import Image, ImageDraw, ImageFont
 def font(size=22, bold=False, mono=False):
     family = 'DejaVuSansMono' if mono else 'DejaVuSans'
     name = family + ('-Bold' if bold else '') + '.ttf'
+    win_name = ('consolab.ttf' if bold else 'consola.ttf') if mono else ('arialbd.ttf' if bold else 'arial.ttf')
     paths = [Path('/usr/share/fonts/truetype/dejavu')/name,
-             Path('/usr/share/fonts/truetype/liberation2')/('LiberationMono-Regular.ttf' if mono else 'LiberationSans-Regular.ttf')]
+             Path('/usr/share/fonts/truetype/liberation2')/('LiberationMono-Regular.ttf' if mono else ('LiberationSans-Bold.ttf' if bold else 'LiberationSans-Regular.ttf')),
+             Path('C:/Windows/Fonts')/win_name]
     for path in paths:
         if path.exists():
-            return ImageFont.truetype(str(path), size)
+            try:
+                return ImageFont.truetype(str(path), size)
+            except OSError:
+                continue
     return ImageFont.load_default(size=size)
 
 

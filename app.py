@@ -1562,20 +1562,34 @@ def get_terminal_lines(output_text, max_lines=28, max_line_chars=120):
     return lines or ['']
 
 
+TERMINAL_FONT_CANDIDATES = (
+    'consola.ttf',
+    'cour.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+    '/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf',
+    'DejaVuSansMono.ttf',
+    'LiberationMono-Regular.ttf',
+)
+
+
+def load_terminal_font(font_size=16):
+    for candidate in TERMINAL_FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(candidate, font_size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=font_size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def create_terminal_image(output_text, img_width=600):
     # Image settings
     width = img_width
     font_size = 16
     padding = 20
-    
-    # Check for font
-    try:
-        font = ImageFont.truetype("consola.ttf", font_size) # Windows console font
-    except IOError:
-        try:
-            font = ImageFont.truetype("cour.ttf", font_size) # Courier
-        except IOError:
-            font = ImageFont.load_default()
+    font = load_terminal_font(font_size)
 
     # Calculate height
     lines = get_terminal_lines(output_text)

@@ -189,6 +189,22 @@ def test_count_output_units_os_steps():
     assert app.count_output_units(experiments) == 3 + 1 + 2
 
 
+def test_load_terminal_font_falls_back_to_sized_default(monkeypatch):
+    def missing_truetype(*_args, **_kwargs):
+        raise OSError("font not found")
+
+    captured = {}
+
+    def fake_default(size=None):
+        captured["size"] = size
+        return "sized-default-font"
+
+    monkeypatch.setattr(app.ImageFont, "truetype", missing_truetype)
+    monkeypatch.setattr(app.ImageFont, "load_default", fake_default)
+    assert app.load_terminal_font(16) == "sized-default-font"
+    assert captured["size"] == 16
+
+
 # --- Auto-detect mode (Phase 3) ---------------------------------------------
 def test_auto_detect_os_mode():
     d = app.detect_mode_and_language("Explore ls, cat, grep commands in Linux")
