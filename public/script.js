@@ -1525,8 +1525,7 @@ function renderExpGrid() {
           <span style="font-size:0.72rem;font-family:'JetBrains Mono',monospace;color:var(--muted);">EXP-${exp.number}</span>
           <i aria-hidden="true" class="fas ${statusIcons[exp.status]}" style="color:${statusColors[exp.status]};font-size:0.85rem;"></i>
         </div>
-        <p style="font-size:0.85rem;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:0.3rem;">${escapeHtml(exp.aim)}</p>
-        <p style="font-size:0.73rem;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.4;">${escapeHtml(exp.aim)}</p>
+        <p style="font-size:0.85rem;font-weight:600;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-bottom:0.3rem;">${escapeHtml(exp.aim)}</p>
         <div style="margin-top:0.6rem;">
           <span class="badge" style="background:${exp.status === 'complete' ? 'rgba(34,197,94,0.1)' : exp.status === 'failed' ? 'var(--error-dim)' : exp.status === 'synthesizing' ? 'var(--accent-dim)' : 'var(--hover)'};color:${statusColors[exp.status]};font-size:0.65rem;">${statusLabels[exp.status]}</span>
           ${exp.status === 'failed' ? `<button class="btn btn-danger" style="margin-left:0.5rem;padding:0.2rem 0.6rem;font-size:0.72rem;" onclick="retryExperiment(${i})">RETRY</button>` : ''}

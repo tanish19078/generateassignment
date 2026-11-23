@@ -363,6 +363,7 @@ context.normalized = normalized;
   await run('startGeneration()');
   assert.equal(labCalls, 2);
   assert.equal(peakInFlight, 1);
+  assert.equal((node('expGrid').innerHTML.match(/Sort a list/g) || []).length, 1);
 
   const retryDelays = [];
   context.setTimeout = (fn, delay) => { retryDelays.push(delay); fn(); return 1; };
