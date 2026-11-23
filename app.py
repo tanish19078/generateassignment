@@ -117,6 +117,10 @@ class LLMTruncatedError(ValueError):
                          'or lower the model\'s reasoning budget before retrying. Saved work is preserved.')
 
 
+class LLMResponseValidationError(ValueError):
+    pass
+
+
 def llm_truncated_response(error):
     return jsonify({'error': str(error), **error.details}), 502
 
@@ -255,10 +259,10 @@ def parse_openai_chat_response(provider_config, body, diagnostic=None):
             raise LLMTruncatedError(metrics)
         content = choice['message']['content']
         if not isinstance(content, str) or not content.strip():
-            raise ValueError('The model returned no text. Retry with a text generation model.')
+            raise LLMResponseValidationError('The model returned no text. Retry with a text generation model.')
         return content
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as err:
-        raise ValueError('The endpoint did not return an OpenAI-compatible chat completion.') from err
+        raise LLMResponseValidationError('The endpoint did not return an OpenAI-compatible chat completion.') from err
 
 
 def create_chat_completion(provider_key, api_key, model, messages, temperature=0.7, top_p=0.9,
@@ -409,9 +413,9 @@ def validate_generation_result(mode, code, concept):
     """
     if mode != 'os':
         if not code or len(code.strip()) < 20:
-            raise ValueError("LLM returned empty or too-short code. Retry needed.")
+            raise LLMResponseValidationError("LLM returned empty or too-short code. Retry needed.")
     if not concept or not concept.strip() or concept.strip() == PLACEHOLDER_CONCEPT:
-        raise ValueError("LLM returned no concept/theory. Retry needed.")
+        raise LLMResponseValidationError("LLM returned no concept/theory. Retry needed.")
 
 
 # ==================== OPTIONAL JEV QUALITY GATE ====================
@@ -1188,6 +1192,8 @@ def api_generate():
         return llm_truncated_response(err)
     except LLMTimeoutError as err:
         return llm_timeout_response(err)
+    except LLMResponseValidationError as err:
+        return jsonify({'error': str(err), 'code': 'malformed_llm_response', 'retryable': True}), 502
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     except LLMConfigurationError:
@@ -1292,6 +1298,10 @@ def api_refine():
         return llm_truncated_response(err)
     except LLMTimeoutError as err:
         return llm_timeout_response(err)
+    except LLMResponseValidationError as err:
+        return jsonify({'error': str(err), 'code': 'malformed_llm_response', 'retryable': True}), 502
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     except LLMConfigurationError:
         raise
     except Exception as e:

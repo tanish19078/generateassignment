@@ -172,8 +172,20 @@ def test_experiment_truncation_is_502_without_automatic_retry(client, capture, m
 def test_generate_rejects_empty_code_response(client, capture):
     capture["responses"]["queue"] = ["[CONCEPT]\nok concept\n[CODE]\n\n[OUTPUT]\n\n[CAPTION]\nx\n"]
     r = client.post("/api/generate", json={"aim": "Sort", "mode": "general", "code_language": "python"})
-    assert r.status_code >= 400
-    assert "error" in r.get_json()
+    assert r.status_code == 502
+    data = r.get_json()
+    assert "error" in data
+    assert data["code"] == "malformed_llm_response"
+    assert data["retryable"] is True
+
+
+def test_generate_rejects_missing_concept_as_retryable_502(client, capture):
+    capture["responses"]["queue"] = ["[CODE]\ndef bubble_sort(arr):\n    return sorted(arr)\n[OUTPUT]\n[1, 2]\n"]
+    r = client.post("/api/generate", json={"aim": "Sort", "mode": "general", "code_language": "python"})
+    assert r.status_code == 502
+    data = r.get_json()
+    assert data["code"] == "malformed_llm_response"
+    assert data["retryable"] is True
 
 
 def test_generate_os_mode_returns_steps(client, capture):
