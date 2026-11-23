@@ -997,15 +997,21 @@ def api_project_preview():
         return jsonify({'error': str(err)}), 400
 
 
-def safe_project_filename(value, fallback):
-    name = os.path.basename(str(value or '')).strip()
+def safe_export_filename(value, fallback, extension='.docx', default_stem='Generated_File'):
+    ext = extension if extension.startswith('.') else f'.{extension}'
+    raw = str(value or '').replace('\\', '/')
+    name = os.path.basename(raw).strip()
     if not name:
         name = fallback
-    if name.lower().endswith('.docx'):
-        name = name[:-5]
+    if name.lower().endswith(ext.lower()):
+        name = name[:-len(ext)]
     name = re.sub(r'[^A-Za-z0-9 _.-]+', '', name).strip(' ._-')
-    name = re.sub(r'[\s.]+', '_', name)[:100] or 'Project_Report'
-    return name + '.docx'
+    name = re.sub(r'[\s.]+', '_', name)[:100] or default_stem
+    return name + ext
+
+
+def safe_project_filename(value, fallback):
+    return safe_export_filename(value, fallback, extension='.docx', default_stem='Project_Report')
 
 
 @app.route('/api/project/download', methods=['POST'])
@@ -1799,7 +1805,12 @@ def api_download():
 
         settings = data.get('settings', {})
         mode = data.get('mode', 'general')
-        output_filename = (settings or {}).get('outputFilename', 'Generated_Practical_File.docx')
+        output_filename = safe_export_filename(
+            (settings or {}).get('outputFilename'),
+            'Generated_Practical_File.docx',
+            extension='.docx',
+            default_stem='Generated_Practical_File',
+        )
 
         file_buf = build_document(experiments, settings, mode)
 
@@ -1832,7 +1843,12 @@ def api_classroom_zip():
 
         settings = data.get('settings', {})
         mode = data.get('mode', 'general')
-        zip_name = (settings or {}).get('zipFilename', 'Classroom_Variations.zip')
+        zip_name = safe_export_filename(
+            (settings or {}).get('zipFilename'),
+            'Classroom_Variations.zip',
+            extension='.zip',
+            default_stem='Classroom_Variations',
+        )
 
         # Guard against runaway batches (per-student unit budget shared across the zip).
         total_units = sum(count_output_units(s.get('experiments', []) or [], mode) for s in students)
@@ -1842,13 +1858,20 @@ def api_classroom_zip():
             }), 400
 
         zip_buf = io.BytesIO()
+        used_names = set()
         with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
             for idx, student in enumerate(students, 1):
                 experiments = student.get('experiments', []) or []
                 if not experiments:
                     continue
                 name = student.get('name') or f'Student_{idx:02d}'
-                safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', str(name)).strip('_') or f'Student_{idx:02d}'
+                base_name = re.sub(r'[^A-Za-z0-9_-]+', '_', str(name)).strip('_')[:80] or f'Student_{idx:02d}'
+                safe_name = base_name
+                suffix = 2
+                while safe_name.lower() in used_names:
+                    safe_name = f'{base_name}_{suffix}'
+                    suffix += 1
+                used_names.add(safe_name.lower())
                 doc_buf = build_document(experiments, settings, mode)
                 zf.writestr(f'{safe_name}.docx', doc_buf.getvalue())
                 doc_buf.close()

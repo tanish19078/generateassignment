@@ -288,6 +288,43 @@ def test_download_empty_experiments_rejected(client):
     assert r.status_code == 400
 
 
+def test_download_sanitizes_output_filename(client):
+    payload = json.dumps({
+        "experiments": [{
+            "aim": "Sort an array", "concept": "sorting concept",
+            "code": "def bubble_sort(a):\n    return sorted(a)", "output": "[1, 2, 3]",
+        }],
+        "settings": {"outputFilename": "../../etc/passwd<>:\"|?*"},
+        "mode": "general",
+    })
+    r = client.post("/api/download", data=payload, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+    disposition = r.headers.get("Content-Disposition", "")
+    assert "passwd.docx" in disposition
+    assert ".." not in disposition
+
+
+def test_classroom_zip_deduplicates_duplicate_student_names(client):
+    import zipfile
+    exp = [{
+        "aim": "Sort an array", "concept": "sorting concept",
+        "code": "def bubble_sort(a):\n    return sorted(a)", "output": "[1, 2, 3]",
+    }]
+    payload = json.dumps({
+        "students": [
+            {"name": "Alex", "experiments": exp},
+            {"name": "Alex", "experiments": exp},
+        ],
+        "settings": {"zipFilename": "../Classroom Report"},
+        "mode": "general",
+    })
+    r = client.post("/api/classroom-zip", data=payload, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+    assert "Classroom_Report.zip" in r.headers.get("Content-Disposition", "")
+    with zipfile.ZipFile(io.BytesIO(r.data), "r") as zf:
+        assert sorted(zf.namelist()) == ["Alex.docx", "Alex_2.docx"]
+
+
 # --- /api/extract-aims (Phase 3) ---------------------------------------------
 def test_extract_aims_rejects_non_pdf(client):
     data = {"file": (io.BytesIO(b"not a pdf"), "notes.txt")}
