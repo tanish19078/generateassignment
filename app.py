@@ -1672,19 +1672,44 @@ def count_output_units(experiments, mode=None):
     return total
 
 
+def _clamp_int_setting(settings, key, default, min_val, max_val):
+    raw = (settings or {}).get(key, default)
+    if raw is None or raw == '' or isinstance(raw, bool):
+        return default
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f'Invalid numeric setting for {key}.') from err
+    return max(min_val, min(max_val, value))
+
+
+def _clamp_float_setting(settings, key, default, min_val, max_val):
+    import math
+    raw = (settings or {}).get(key, default)
+    if raw is None or raw == '' or isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f'Invalid numeric setting for {key}.') from err
+    if not math.isfinite(value):
+        raise ValueError(f'Invalid numeric setting for {key}.')
+    return max(min_val, min(max_val, value))
+
+
 def build_document(experiments, settings, mode):
     """Build a .docx from experiments and return a seeked BytesIO. Reused by
     /api/download and /api/classroom-zip."""
     settings = settings or {}
     if mode == 'cn' or all(exp.get('mode') == 'cn' for exp in experiments):
         return build_cn_document(experiments, settings)
-    font_name = settings.get('fontName', 'Times New Roman')
-    body_size = int(settings.get('bodySize', 12))
-    heading_size = int(settings.get('headingSize', 14))
-    code_size = int(settings.get('codeSize', 10))
-    caption_size = int(settings.get('captionSize', 10))
-    image_width_inches = float(settings.get('imageWidth', 5.0))
-    terminal_img_width = int(settings.get('terminalImgWidth', 600))
+    font_name = str(settings.get('fontName') or 'Times New Roman').strip() or 'Times New Roman'
+    body_size = _clamp_int_setting(settings, 'bodySize', 12, 8, 36)
+    heading_size = _clamp_int_setting(settings, 'headingSize', 14, 10, 48)
+    code_size = _clamp_int_setting(settings, 'codeSize', 10, 6, 24)
+    caption_size = _clamp_int_setting(settings, 'captionSize', 10, 6, 24)
+    image_width_inches = _clamp_float_setting(settings, 'imageWidth', 5.0, 1.0, 7.0)
+    terminal_img_width = _clamp_int_setting(settings, 'terminalImgWidth', 600, 200, 1600)
 
     # Bug 4 — cap terminal image width on large batches to limit peak memory.
     if len(experiments) > 15:

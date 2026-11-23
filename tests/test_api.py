@@ -325,6 +325,30 @@ def test_classroom_zip_deduplicates_duplicate_student_names(client):
         assert sorted(zf.namelist()) == ["Alex.docx", "Alex_2.docx"]
 
 
+def test_download_clamps_extreme_settings_and_rejects_non_numeric(client):
+    exp = [{
+        "aim": "Sort an array", "concept": "sorting concept",
+        "code": "def bubble_sort(a):\n    return sorted(a)", "output": "[1, 2, 3]",
+    }]
+    clamped_payload = json.dumps({
+        "experiments": exp,
+        "settings": {"terminalImgWidth": 0, "imageWidth": 999, "bodySize": -5},
+        "mode": "general",
+    })
+    r = client.post("/api/download", data=clamped_payload, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+    assert r.data[:2] == b"PK"
+
+    invalid_payload = json.dumps({
+        "experiments": exp,
+        "settings": {"terminalImgWidth": "not-a-number"},
+        "mode": "general",
+    })
+    bad = client.post("/api/download", data=invalid_payload, headers={"Content-Type": "application/json"})
+    assert bad.status_code == 400
+    assert "terminalImgWidth" in bad.get_json()["error"]
+
+
 # --- /api/extract-aims (Phase 3) ---------------------------------------------
 def test_extract_aims_rejects_non_pdf(client):
     data = {"file": (io.BytesIO(b"not a pdf"), "notes.txt")}
