@@ -52,6 +52,23 @@ def test_validate_response_os_mode_skips_code_length():
     app.validate_generation_result("os", "", "OS theory present.")
 
 
+def test_parse_and_validate_rejects_missing_concept():
+    parsed = app.parse_generation_text(
+        "[CODE]\ndef bubble_sort(arr):\n    return sorted(arr)\n[OUTPUT]\n[1, 2, 3]\n",
+        "general",
+        "python",
+    )
+    assert parsed["concept"] == ""
+    with pytest.raises(ValueError, match="no concept/theory"):
+        app.validate_generation_result("general", parsed["code"], parsed["concept"])
+    with pytest.raises(ValueError, match="no concept/theory"):
+        app.validate_generation_result(
+            "general",
+            "def bubble_sort(arr):\n    return sorted(arr)\n",
+            "No concept description provided by API.",
+        )
+
+
 # --- Bug 5: Language validation ---------------------------------------------
 def test_validate_code_language_python_correct():
     code = "import sys\n\ndef main():\n    print('hi')\n"

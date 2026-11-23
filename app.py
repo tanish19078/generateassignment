@@ -398,6 +398,9 @@ def validate_code_language(code, target_language):
     return has_positive and not has_negative
 
 
+PLACEHOLDER_CONCEPT = "No concept description provided by API."
+
+
 def validate_generation_result(mode, code, concept):
     """Raise ValueError when the parsed result is clearly empty/malformed.
 
@@ -407,7 +410,7 @@ def validate_generation_result(mode, code, concept):
     if mode != 'os':
         if not code or len(code.strip()) < 20:
             raise ValueError("LLM returned empty or too-short code. Retry needed.")
-    if not concept or not concept.strip():
+    if not concept or not concept.strip() or concept.strip() == PLACEHOLDER_CONCEPT:
         raise ValueError("LLM returned no concept/theory. Retry needed.")
 
 
@@ -799,10 +802,8 @@ Write a very short (3-5 words) descriptive caption for the output.{variation_not
 
 def parse_generation_text(text, mode, target_language=''):
     """Parse a raw LLM response into a result dict with concept/code/output/steps/caption."""
-    concept = extract_section("CONCEPT", text)
+    concept = (extract_section("CONCEPT", text) or "").strip()
     caption = extract_section("CAPTION", text)
-    if not concept:
-        concept = "No concept description provided by API."
     if not caption:
         caption = "Experiment Output"
 
