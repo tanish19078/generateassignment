@@ -134,3 +134,72 @@ def test_command_blocks_are_left_aligned_and_experiments_use_heading_breaks():
     assert second.paragraph_format.page_break_before is True
     figures=[p for p in doc.paragraphs if 'Fig ' in p.text]
     assert figures and all(p.paragraph_format.keep_together for p in figures)
+
+
+def test_render_figure_caches_identical_png_and_invalidates_on_changes():
+    import io
+    from PIL import Image
+    from cn.rendering import _render_cached, render_figure, with_previews
+
+    _render_cached.cache_clear()
+    exp = build_experiment(CATALOG[2][2], {'name': 'Tanish', 'roll': '42', 'section': 'G1'})
+    figure = exp['figures'][0]
+
+    first = render_figure(exp, figure)
+    misses_after_first = _render_cached.cache_info().misses
+    second = render_figure(exp, figure)
+    info = _render_cached.cache_info()
+
+    assert first == second
+    assert info.misses == misses_after_first
+    assert info.hits >= 1
+    with Image.open(io.BytesIO(first)) as img:
+        assert img.format == 'PNG'
+        assert img.width >= 1000
+
+    # Attaching data_url in-place via with_previews must still hit the same cached entry.
+    with_previews(exp)
+    assert render_figure(exp, exp['figures'][0]) == first
+
+    # Mutating profile in place must produce distinct valid PNG bytes.
+    profile_changed = copy.deepcopy(exp)
+    profile_changed['profile']['name'] = 'Aditi'
+    third = render_figure(profile_changed, figure)
+    assert third != first
+    with Image.open(io.BytesIO(third)) as img:
+        assert img.format == 'PNG'
+
+    # Mutating topology in place must produce distinct valid PNG bytes.
+    topo_changed = copy.deepcopy(exp)
+    topo_changed['topology']['devices'][0]['ports']['FastEthernet0']['ip'] = '192.168.99.99'
+    fourth = render_figure(topo_changed, figure)
+    assert fourth != first
+    with Image.open(io.BytesIO(fourth)) as img:
+        assert img.format == 'PNG'
+
+
+def test_tables_use_table_level_borders_with_header_and_cant_split():
+    from cn.documents import build_cn_document
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+
+    doc = Document(build_cn_document([{'aim': CATALOG[6][2], 'profile': {'name': 'Tanish'}}]))
+    assert doc.tables
+    for tbl in doc.tables:
+        tbl_borders = tbl._tbl.tblPr.find(qn('w:tblBorders'))
+        assert tbl_borders is not None
+        for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+            assert tbl_borders.find(qn(f'w:{edge}')) is not None
+        assert tbl._tbl.xpath('.//w:tcBorders') == []
+        assert tbl.rows[0]._tr.trPr.find(qn('w:tblHeader')) is not None
+        assert all(row._tr.trPr.find(qn('w:cantSplit')) is not None for row in tbl.rows)
+        hdr_p = tbl.rows[0].cells[0].paragraphs[0]
+        body_p = tbl.rows[-1].cells[0].paragraphs[0]
+        assert hdr_p.alignment == WD_ALIGN_PARAGRAPH.LEFT
+        assert hdr_p.paragraph_format.keep_with_next is True
+        assert body_p.paragraph_format.keep_with_next is not True
+        assert hdr_p.runs[0].bold is True
+        assert not body_p.runs[0].bold
+        assert hdr_p.runs[0].font.name == 'Times New Roman' and hdr_p.runs[0].font.size.pt == 12
+        assert body_p.runs[0].font.name == 'Times New Roman' and body_p.runs[0].font.size.pt == 12
