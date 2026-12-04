@@ -8,8 +8,8 @@ function node(id) {
   if (!nodes.has(id)) {
     const classes = new Set();
     nodes.set(id, {
-      value: '', innerHTML: '', textContent: '', style: {}, dataset: {}, checked: false,
-      disabled: false, className: '', files: [], scrollHeight: 0, scrollTop: 0,
+      value: '', innerHTML: '', textContent: '', style: {}, dataset: {}, attrs: {}, checked: false,
+      disabled: false, className: '', files: [], children: [], scrollHeight: 0, scrollTop: 0,
       classList: {
         add(...names) { names.forEach(name => classes.add(name)); },
         remove(...names) { names.forEach(name => classes.delete(name)); },
@@ -23,7 +23,10 @@ function node(id) {
         contains(name) { return classes.has(name); },
       },
       insertAdjacentHTML(where, html) { this.innerHTML += html; },
-      addEventListener() {}, appendChild() {}, remove() {}, setAttribute() {}, select() {}, click() {},
+      addEventListener() {}, appendChild(child) { this.children.push(child); }, remove() {},
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return this.attrs[name]; },
+      select() {}, click() {},
       querySelector() { return node('child'); },
     });
   }
@@ -73,6 +76,7 @@ const context = vm.createContext({
     querySelectorAll: () => [],
     addEventListener() {},
     createElement: () => node('created'),
+    createDocumentFragment: () => ({ children: [], appendChild(child) { this.children.push(child); } }),
     execCommand: () => true,
     body: { style: { setProperty() {} }, appendChild() {} },
   },
@@ -418,7 +422,106 @@ context.normalized = normalized;
   finishLab(new Response(JSON.stringify(labResult)));
   await stoppedLab;
   assert.notEqual(run('state.experiments[0].status'), 'complete');
-  console.log('Project File frontend contracts passed (mode, prompt, validation, XSS, stale state and restore).');
+
+  // Collector prompts are cached per submode; transient errors are never cached.
+  run('delete projectPromptCache.frontend; delete projectPromptCache.dbms;');
+  const promptFetches = [];
+  let failDbmsPrompt = true;
+  context.fetch = async (url) => {
+    promptFetches.push(String(url));
+    if (String(url).endsWith('/dbms') && failDbmsPrompt) {
+      return new Response(JSON.stringify({ error: 'Temporary outage' }), { status: 503 });
+    }
+    const kind = String(url).split('/').pop();
+    return new Response(JSON.stringify({ prompt: `PROMPT:${kind}` }), { status: 200 });
+  };
+  run('state.config.projectSubmode="frontend"');
+  await run('loadProjectPrompt()');
+  assert.equal(node('projectCollectorPrompt').textContent, 'PROMPT:frontend');
+  run('state.config.projectSubmode="dbms"');
+  await run('loadProjectPrompt()');
+  assert.ok(node('projectCollectorPrompt').textContent.includes('Temporary outage'));
+  assert.equal(run('projectPromptCache.dbms'), undefined);
+  failDbmsPrompt = false;
+  await run('loadProjectPrompt()');
+  assert.equal(node('projectCollectorPrompt').textContent, 'PROMPT:dbms');
+  // Switching back and forth hits cache without extra fetches.
+  run('state.config.projectSubmode="frontend"');
+  await run('loadProjectPrompt()');
+  run('state.config.projectSubmode="dbms"');
+  await run('loadProjectPrompt()');
+  assert.deepEqual(promptFetches, [
+    '/api/project/prompt/frontend',
+    '/api/project/prompt/dbms',
+    '/api/project/prompt/dbms',
+  ]);
+  context.fetch = normalFetch;
+
+  // Accordion toggling updates classes and aria-expanded in-place without destroying review DOM.
+  run('state.config.mode="project"; state.projectFile.report=report; state.expandedExps.clear(); renderProjectReview()');
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="proj-sec-0"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="proj-btn-0"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="proj-chev-0"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="proj-body-0"'));
+  node('reviewAccordion').innerHTML = 'SENTINEL_PROJECT_DOM';
+  run('toggleProjectSection(0)');
+  assert.equal(node('reviewAccordion').innerHTML, 'SENTINEL_PROJECT_DOM');
+  assert.equal(node('proj-body-0').classList.contains('open'), true);
+  assert.equal(node('proj-chev-0').classList.contains('open'), true);
+  assert.equal(node('proj-btn-0').getAttribute('aria-expanded'), 'true');
+  run('toggleProjectSection(0)');
+  assert.equal(node('reviewAccordion').innerHTML, 'SENTINEL_PROJECT_DOM');
+  assert.equal(node('proj-body-0').classList.contains('open'), false);
+  assert.equal(node('proj-chev-0').classList.contains('open'), false);
+  assert.equal(node('proj-btn-0').getAttribute('aria-expanded'), 'false');
+
+  run('state.config.mode="coding"; state.experiments=[{id:0,aim:"Sort",number:"001",theory:"T",code:"C",output:"O",status:"complete"}]; state.expandedExps.clear(); renderReview()');
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="btn-0"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="body-0"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('id="chev-0"'));
+  node('reviewAccordion').innerHTML = 'SENTINEL_LAB_DOM';
+  run('toggleAccordion(0)');
+  assert.equal(node('reviewAccordion').innerHTML, 'SENTINEL_LAB_DOM');
+  assert.equal(node('body-0').classList.contains('open'), true);
+  assert.equal(node('chev-0').classList.contains('open'), true);
+  assert.equal(node('btn-0').getAttribute('aria-expanded'), 'true');
+  run('toggleAccordion(0)');
+  assert.equal(node('body-0').classList.contains('open'), false);
+  assert.equal(node('btn-0').getAttribute('aria-expanded'), 'false');
+
+  // Export logs render synchronously via DocumentFragment with no artificial setTimeout delays.
+  let scheduledTimeouts = 0;
+  context.setTimeout = (fn) => { scheduledTimeouts++; fn(); return 1; };
+  node('exportTerminal').children = [];
+  run('state.config.mode="coding"; renderExport()');
+  assert.equal(scheduledTimeouts, 0);
+  assert.equal(node('exportTerminal').children.length, 1);
+  assert.equal(node('exportTerminal').children[0].children.length, 7);
+
+  node('exportTerminal').children = [];
+  run('state.config.mode="project"; state.projectFile.report=report; renderProjectExport()');
+  assert.equal(scheduledTimeouts, 0);
+  assert.equal(node('exportTerminal').children.length, 1);
+  assert.equal(node('exportTerminal').children[0].children.length, 5);
+
+  // buildGeneratePayload propagates jev_quality_gate and single-pass escapeHtml escapes all 5 chars.
+  run('state.config.jevQualityGate = false');
+  assert.equal(run('buildGeneratePayload("Sort", "seed1").jev_quality_gate'), false);
+  run('state.config.jevQualityGate = true');
+  assert.equal(run('buildGeneratePayload("Sort", "seed1").jev_quality_gate'), true);
+  assert.equal(run(`escapeHtml('<a href="x">&\\'</a>')`), '&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;');
+
+  // Deferred context input debounces sessionStorage writes instead of serializing on every keystroke.
+  const queuedTimers = [];
+  context.setTimeout = (fn, delay) => { queuedTimers.push({ fn, delay }); return queuedTimers.length; };
+  stored.delete('practigen_session_v6');
+  run("markProjectContextStale('{\"draft\":1}', true)");
+  assert.equal(stored.get('practigen_session_v6'), undefined);
+  assert.equal(queuedTimers.length, 1);
+  queuedTimers[0].fn();
+  assert.ok(stored.get('practigen_session_v6').includes('\\"draft\\":1'));
+
+  console.log('Project File frontend contracts passed (mode, prompt, validation, XSS, stale state, restore, caching and in-place accordion).');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
