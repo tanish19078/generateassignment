@@ -80,6 +80,43 @@ SECTION_WORD_GUIDANCE = {
 }
 
 _INVALID_XML_CONTROLS = re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F]')
+_SQL_BLOCK_COMMENT_RE = re.compile(r'/\*.*?\*/', re.DOTALL)
+_SQL_LINE_COMMENT_RE = re.compile(r'--[^\n]*')
+_SQL_STRING_RE = re.compile(r"'(?:''|[^'])*'")
+_CREATE_TABLE_RE = re.compile(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_`"\[\].$]+)\s*\(', re.I)
+_SQL_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_$]*')
+_CONTEXT_MARKER_RE = re.compile(r'PROJECT_CONTEXT_START\s*(.*?)\s*PROJECT_CONTEXT_END', re.DOTALL | re.I)
+_FENCE_START_RE = re.compile(r'^```(?:json)?\s*', re.I)
+_FENCE_END_RE = re.compile(r'\s*```$')
+_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*"\s*)|,\s*(?=[}\]])', re.DOTALL)
+_JSON_FENCE_RE = re.compile(r'\s*```json\b', re.I)
+_JSON_DECODER = json.JSONDecoder(strict=False)
+_ALLOWED_FIGURE_SECTIONS = {
+    'frontend': frozenset(('design', 'architecture', 'methodology', 'result', 'results')),
+    'dbms': frozenset(('erd', 'e-r diagram', 'use_case', 'use case', 'result', 'results')),
+}
+_SECTION_ROLES = {
+    'design': 'design', 'architecture': 'design', 'methodology': 'design',
+    'result': 'results', 'results': 'results',
+    'erd': 'erd', 'e-r diagram': 'erd',
+    'use_case': 'use_case', 'use case': 'use_case',
+}
+_SECTION_TARGETS = {
+    'abstract': '200-300 words',
+    'introduction_background': '700-1100 words',
+    'introduction_significance': '250-450 words',
+    'problem_definition': '400-700 words',
+    'design_methodology': '800-1300 words',
+    'results_summary': '250-500 words',
+    'introduction': '500-900 words',
+    'erd_description': '300-600 words',
+    'schema_description': '300-600 words',
+    'use_cases_introduction': '150-300 words',
+}
+
+
+def _image_key(filename):
+    return str(filename or '').replace('\\', '/').split('/')[-1].lower()
 
 
 class ProjectContextError(ValueError):
@@ -122,16 +159,11 @@ def _created_table_names(sql):
     literals are removed, and a definition counts only when it has a non-empty,
     balanced parenthesized body.
     """
-    text = re.sub(r'/\*.*?\*/', ' ', sql or '', flags=re.DOTALL)
-    text = re.sub(r'--[^\n]*', ' ', text)
-    text = re.sub(r"'(?:''|[^'])*'", ' ', text)
-    pattern = re.compile(
-        r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
-        r'([A-Za-z0-9_`"\[\].$]+)\s*\(',
-        re.IGNORECASE,
-    )
+    text = _SQL_BLOCK_COMMENT_RE.sub(' ', sql or '')
+    text = _SQL_LINE_COMMENT_RE.sub(' ', text)
+    text = _SQL_STRING_RE.sub(' ', text)
     names = set()
-    for match in pattern.finditer(text):
+    for match in _CREATE_TABLE_RE.finditer(text):
         depth = 1
         cursor = match.end()
         while cursor < len(text) and depth:
@@ -174,17 +206,23 @@ def _text_list(value, path, errors, max_items=100, item_max=2_000):
     return result
 
 
-def _record_list(value, path, fields, errors, max_items=100, field_max=6_000):
-    if value is None:
+def _list_items(raw, path, max_items, errors):
+    if raw is None:
         return []
-    if not isinstance(value, list):
+    if not isinstance(raw, list):
         errors.append(f'{path} must be an array of objects.')
         return []
-    if len(value) > max_items:
+    if len(raw) > max_items:
         errors.append(f'{path} cannot contain more than {max_items} items.')
+    return [
+        (index, _object(item, f'{path}[{index}]', errors))
+        for index, item in enumerate(raw[:max_items])
+    ]
+
+
+def _record_list(value, path, fields, errors, max_items=100, field_max=6_000):
     records = []
-    for index, item in enumerate(value[:max_items]):
-        item = _object(item, f'{path}[{index}]', errors)
+    for index, item in _list_items(value, path, max_items, errors):
         record = {
             field: _clean_text(item.get(field), f'{path}[{index}].{field}', errors, field_max)
             for field in fields
@@ -203,14 +241,12 @@ def _extract_json(raw):
         raise ProjectContextError(f'Context exceeds the {MAX_CONTEXT_CHARS:,}-character limit.')
 
     text = raw.lstrip('\ufeff').strip()
-    marker_match = re.search(
-        r'PROJECT_CONTEXT_START\s*(.*?)\s*PROJECT_CONTEXT_END', text, re.DOTALL | re.IGNORECASE,
-    )
+    marker_match = _CONTEXT_MARKER_RE.search(text)
     if marker_match:
         text = marker_match.group(1).strip()
     if text.startswith('```'):
-        text = re.sub(r'^```(?:json)?\s*', '', text, count=1, flags=re.IGNORECASE)
-        text = re.sub(r'\s*```$', '', text, count=1)
+        text = _FENCE_START_RE.sub('', text, count=1)
+        text = _FENCE_END_RE.sub('', text, count=1)
 
     start = text.find('{')
     if start < 0:
@@ -218,10 +254,9 @@ def _extract_json(raw):
     text = text[start:]
     # Remove trailing commas outside strings only. SQL, quotes and backslashes
     # inside values must never be rewritten or guessed.
-    text = re.sub(r'("(?:\\.|[^"\\])*"\s*)|,\s*(?=[}\]])',
-                  lambda match: match.group(1) or '', text, flags=re.DOTALL)
+    text = _TRAILING_COMMA_RE.sub(lambda match: match.group(1) or '', text)
     try:
-        parsed, end = json.JSONDecoder(strict=False).raw_decode(text)
+        parsed, end = _JSON_DECODER.raw_decode(text)
     except json.JSONDecodeError as err:
         raise ProjectContextError(
             f'Context JSON is invalid at line {err.lineno}, column {err.colno}: {err.msg}. '
@@ -265,32 +300,18 @@ def _normalize_common(data, submode, errors):
         'references': _text_list(project.get('references'), 'project.references', errors, 80, 4_000),
     }
 
-    result_items = project.get('results')
-    if result_items is None:
-        result_items = []
-    if not isinstance(result_items, list):
-        errors.append('project.results must be an array of objects.')
-        result_items = []
-    if len(result_items) > 30:
-        errors.append('project.results cannot contain more than 30 items.')
-    for index, item in enumerate(result_items[:30]):
-        item = _object(item, f'project.results[{index}]', errors)
+    for index, item in _list_items(project.get('results'), 'project.results', 30, errors):
+        prefix = f'project.results[{index}]'
         result = {
-            'id': _clean_text(item.get('id'), f'project.results[{index}].id', errors, 100),
-            'title': _clean_text(item.get('title'), f'project.results[{index}].title', errors, 300),
-            'description': _clean_text(
-                item.get('description'), f'project.results[{index}].description', errors, 12_000,
-            ),
-            'evidence': _text_list(
-                item.get('evidence'), f'project.results[{index}].evidence', errors, 30, 2_000,
-            ),
+            'id': _clean_text(item.get('id'), f'{prefix}.id', errors, 100),
+            'title': _clean_text(item.get('title'), f'{prefix}.title', errors, 300),
+            'description': _clean_text(item.get('description'), f'{prefix}.description', errors, 12_000),
+            'evidence': _text_list(item.get('evidence'), f'{prefix}.evidence', errors, 30, 2_000),
             'screenshot_filename': _clean_text(
-                item.get('screenshot_filename'),
-                f'project.results[{index}].screenshot_filename', errors, 260,
+                item.get('screenshot_filename'), f'{prefix}.screenshot_filename', errors, 260,
             ),
         }
-        if any((result['id'], result['title'], result['description'], result['evidence'],
-                result['screenshot_filename'])):
+        if any(result.values()):
             normalized_project['results'].append(result)
 
     normalized_student = {
@@ -310,21 +331,12 @@ def _normalize_common(data, submode, errors):
         ('filename', 'caption', 'section', 'use_case_id'), errors, 30, 1_000,
     )
     evidence = []
-    raw_evidence = data.get('evidence')
-    if raw_evidence is None:
-        raw_evidence = []
-    if not isinstance(raw_evidence, list):
-        errors.append('evidence must be an array of objects.')
-        raw_evidence = []
-    if len(raw_evidence) > 200:
-        errors.append('evidence cannot contain more than 200 items.')
-    for index, item in enumerate(raw_evidence[:200]):
-        item = _object(item, f'evidence[{index}]', errors)
+    for index, item in _list_items(data.get('evidence'), 'evidence', 200, errors):
         record = {
             'claim': _clean_text(item.get('claim'), f'evidence[{index}].claim', errors, 4_000),
             'paths': _text_list(item.get('paths'), f'evidence[{index}].paths', errors, 30, 1_000),
         }
-        if record['claim'] or record['paths']:
+        if any(record.values()):
             evidence.append(record)
 
     return {
@@ -364,77 +376,54 @@ def _normalize_frontend(data, errors):
 def _normalize_dbms(data, errors):
     raw = _object(data.get('dbms'), 'dbms', errors)
     entities = []
-    raw_entities = raw.get('entities') or []
-    if not isinstance(raw_entities, list):
-        errors.append('dbms.entities must be an array of objects.')
-        raw_entities = []
-    if len(raw_entities) > 100:
-        errors.append('dbms.entities cannot contain more than 100 items.')
-    for index, item in enumerate(raw_entities[:100]):
-        item = _object(item, f'dbms.entities[{index}]', errors)
+    for index, item in _list_items(raw.get('entities'), 'dbms.entities', 100, errors):
+        prefix = f'dbms.entities[{index}]'
         entity = {
-            'name': _clean_text(item.get('name'), f'dbms.entities[{index}].name', errors, 200),
-            'description': _clean_text(
-                item.get('description'), f'dbms.entities[{index}].description', errors, 4_000,
-            ),
+            'name': _clean_text(item.get('name'), f'{prefix}.name', errors, 200),
+            'description': _clean_text(item.get('description'), f'{prefix}.description', errors, 4_000),
             'attributes': _record_list(
-                item.get('attributes'), f'dbms.entities[{index}].attributes',
+                item.get('attributes'), f'{prefix}.attributes',
                 ('name', 'data_type', 'key', 'constraints', 'description'), errors, 100, 2_000,
             ),
         }
-        if entity['name'] or entity['description'] or entity['attributes']:
+        if any(entity.values()):
             entities.append(entity)
 
     tables = []
-    raw_tables = raw.get('tables') or []
-    if not isinstance(raw_tables, list):
-        errors.append('dbms.tables must be an array of objects.')
-        raw_tables = []
-    if len(raw_tables) > 100:
-        errors.append('dbms.tables cannot contain more than 100 items.')
-    for index, item in enumerate(raw_tables[:100]):
-        item = _object(item, f'dbms.tables[{index}]', errors)
+    for index, item in _list_items(raw.get('tables'), 'dbms.tables', 100, errors):
+        prefix = f'dbms.tables[{index}]'
         table = {
-            'name': _clean_text(item.get('name'), f'dbms.tables[{index}].name', errors, 200),
-            'purpose': _clean_text(item.get('purpose'), f'dbms.tables[{index}].purpose', errors, 4_000),
+            'name': _clean_text(item.get('name'), f'{prefix}.name', errors, 200),
+            'purpose': _clean_text(item.get('purpose'), f'{prefix}.purpose', errors, 4_000),
             'columns': _record_list(
-                item.get('columns'), f'dbms.tables[{index}].columns',
+                item.get('columns'), f'{prefix}.columns',
                 ('name', 'data_type', 'constraints', 'references', 'description'), errors, 150, 2_000,
             ),
         }
-        if table['name'] or table['purpose'] or table['columns']:
+        if any(table.values()):
             tables.append(table)
 
     use_cases = []
-    raw_use_cases = raw.get('use_cases') or []
-    if not isinstance(raw_use_cases, list):
-        errors.append('dbms.use_cases must be an array of objects.')
-        raw_use_cases = []
-    if len(raw_use_cases) > 40:
-        errors.append('dbms.use_cases cannot contain more than 40 items.')
-    for index, item in enumerate(raw_use_cases[:40]):
-        item = _object(item, f'dbms.use_cases[{index}]', errors)
+    for index, item in _list_items(raw.get('use_cases'), 'dbms.use_cases', 40, errors):
+        prefix = f'dbms.use_cases[{index}]'
         use_case = {
-            'id': _clean_text(item.get('id'), f'dbms.use_cases[{index}].id', errors, 100),
-            'title': _clean_text(item.get('title'), f'dbms.use_cases[{index}].title', errors, 300),
+            'id': _clean_text(item.get('id'), f'{prefix}.id', errors, 100),
+            'title': _clean_text(item.get('title'), f'{prefix}.title', errors, 300),
             'problem_statement': _clean_text(
-                item.get('problem_statement'), f'dbms.use_cases[{index}].problem_statement', errors, 8_000,
+                item.get('problem_statement'), f'{prefix}.problem_statement', errors, 8_000,
             ),
-            'sql': _clean_text(item.get('sql'), f'dbms.use_cases[{index}].sql', errors, 30_000),
+            'sql': _clean_text(item.get('sql'), f'{prefix}.sql', errors, 30_000),
             'output_description': _clean_text(
-                item.get('output_description'), f'dbms.use_cases[{index}].output_description', errors, 8_000,
+                item.get('output_description'), f'{prefix}.output_description', errors, 8_000,
             ),
             'concepts_covered': _text_list(
-                item.get('concepts_covered'), f'dbms.use_cases[{index}].concepts_covered', errors, 30,
+                item.get('concepts_covered'), f'{prefix}.concepts_covered', errors, 30,
             ),
             'screenshot_filename': _clean_text(
-                item.get('screenshot_filename'),
-                f'dbms.use_cases[{index}].screenshot_filename', errors, 260,
+                item.get('screenshot_filename'), f'{prefix}.screenshot_filename', errors, 260,
             ),
         }
-        if any((use_case['id'], use_case['title'], use_case['problem_statement'], use_case['sql'],
-                use_case['output_description'], use_case['concepts_covered'],
-                use_case['screenshot_filename'])):
+        if any(use_case.values()):
             use_cases.append(use_case)
 
     return {
@@ -468,14 +457,15 @@ def validate_project_context(raw, expected_submode=None):
         response['errors'].append(str(err))
         return response
 
-    try:
-        serialized_size = len(json.dumps(data, ensure_ascii=False))
-    except (TypeError, ValueError):
-        response['errors'].append('Context contains values that cannot be represented as JSON.')
-        return response
-    if serialized_size > MAX_CONTEXT_CHARS:
-        response['errors'].append(f'Context exceeds the {MAX_CONTEXT_CHARS:,}-character limit.')
-        return response
+    if isinstance(raw, dict):
+        try:
+            serialized_size = len(json.dumps(data, ensure_ascii=False))
+        except (TypeError, ValueError):
+            response['errors'].append('Context contains values that cannot be represented as JSON.')
+            return response
+        if serialized_size > MAX_CONTEXT_CHARS:
+            response['errors'].append(f'Context exceeds the {MAX_CONTEXT_CHARS:,}-character limit.')
+            return response
 
     version = data.get('schema_version')
     if version != SCHEMA_VERSION:
@@ -509,90 +499,77 @@ def validate_project_context(raw, expected_submode=None):
         )
 
     project = normalized['project']
-    required_text = (
-        ('project.title', project['title']),
-        ('project.summary', project['summary']),
-        ('project.problem_statement', project['problem_statement']),
-    )
-    for path, value in required_text:
-        if not value:
-            response['missing_fields'].append(path)
-    if not project['objectives']:
-        response['missing_fields'].append('project.objectives')
-    if not project['software_requirements']:
-        response['missing_fields'].append('project.software_requirements')
+    missing = response['missing_fields']
+    warnings = response['warnings']
+    for key in ('title', 'summary', 'problem_statement', 'objectives', 'software_requirements'):
+        if not project[key]:
+            missing.append(f'project.{key}')
 
-    allowed_figure_sections = {
-        'frontend': {'design', 'architecture', 'methodology', 'result', 'results'},
-        'dbms': {'erd', 'e-r diagram', 'use_case', 'use case', 'result', 'results'},
-    }[submode]
+    allowed_figure_sections = _ALLOWED_FIGURE_SECTIONS[submode]
     for index, figure in enumerate(normalized['figures']):
         for field in ('filename', 'caption', 'section'):
             if not figure[field]:
-                response['missing_fields'].append(f'figures[{index}].{field}')
+                missing.append(f'figures[{index}].{field}')
         if figure['section'] and figure['section'].lower() not in allowed_figure_sections:
-            response['errors'].append(
+            errors.append(
                 f"figures[{index}].section must be one of: {', '.join(sorted(allowed_figure_sections))}."
             )
 
     if submode == 'frontend':
         frontend = normalized['frontend']
-        if not frontend['stack']:
-            response['missing_fields'].append('frontend.stack')
-        if not frontend['pages']:
-            response['missing_fields'].append('frontend.pages')
-        if not project['results']:
-            response['missing_fields'].append('project.results')
+        for path, value in (
+            ('frontend.stack', frontend['stack']),
+            ('frontend.pages', frontend['pages']),
+            ('project.results', project['results']),
+        ):
+            if not value:
+                missing.append(path)
         for index, result in enumerate(project['results']):
             for field in ('title', 'description', 'screenshot_filename'):
                 if not result[field]:
-                    response['missing_fields'].append(f'project.results[{index}].{field}')
-        for index, item in enumerate(frontend['stack']):
-            if not item['name']:
-                response['missing_fields'].append(f'frontend.stack[{index}].name')
-        for index, item in enumerate(frontend['pages']):
-            if not item['name']:
-                response['missing_fields'].append(f'frontend.pages[{index}].name')
+                    missing.append(f'project.results[{index}].{field}')
+        for path, items in (('frontend.stack', frontend['stack']), ('frontend.pages', frontend['pages'])):
+            for index, item in enumerate(items):
+                if not item['name']:
+                    missing.append(f'{path}[{index}].name')
         screenshot_keys = [
-            result['screenshot_filename'].replace('\\', '/').split('/')[-1].lower()
+            _image_key(result['screenshot_filename'])
             for result in project['results'] if result['screenshot_filename']
         ]
         if len(screenshot_keys) != len(set(screenshot_keys)):
-            response['errors'].append('Each Frontend result must declare a unique screenshot filename.')
+            errors.append('Each Frontend result must declare a unique screenshot filename.')
         if not (FRONTEND_RESULT_MIN <= len(project['results']) <= FRONTEND_RESULT_MAX):
-            response['missing_fields'].append(
+            missing.append(
                 f'project.results ({FRONTEND_RESULT_MIN}-{FRONTEND_RESULT_MAX} screenshot-led entries required)'
             )
         if not frontend['components']:
-            response['warnings'].append('No frontend components or modules were identified.')
+            warnings.append('No frontend components or modules were identified.')
     else:
         dbms = normalized['dbms']
         if not dbms['database_engine']:
-            response['missing_fields'].append('dbms.database_engine')
+            missing.append('dbms.database_engine')
         if len(dbms['entities']) < 2:
-            response['missing_fields'].append('dbms.entities (at least 2)')
+            missing.append('dbms.entities (at least 2)')
         entity_names = {}
         for index, entity in enumerate(dbms['entities']):
             if not entity['name']:
-                response['missing_fields'].append(f'dbms.entities[{index}].name')
+                missing.append(f'dbms.entities[{index}].name')
             elif entity['name'].casefold() in entity_names:
                 errors.append(f"dbms.entities[{index}].name duplicates another entity: {entity['name']}.")
             else:
                 entity_names[entity['name'].casefold()] = entity['name']
             if not entity['attributes']:
-                response['missing_fields'].append(f'dbms.entities[{index}].attributes')
+                missing.append(f'dbms.entities[{index}].attributes')
             for attr_index, attribute in enumerate(entity['attributes']):
                 for field in ('name', 'data_type'):
                     if not attribute[field]:
-                        response['missing_fields'].append(
-                            f'dbms.entities[{index}].attributes[{attr_index}].{field}'
-                        )
+                        missing.append(f'dbms.entities[{index}].attributes[{attr_index}].{field}')
         if not dbms['relationships']:
-            response['missing_fields'].append('dbms.relationships')
+            missing.append('dbms.relationships')
         for index, relationship in enumerate(dbms['relationships']):
             for field in ('from_entity', 'to_entity', 'cardinality'):
                 if not relationship[field]:
-                    response['missing_fields'].append(f'dbms.relationships[{index}].{field}')
+                    missing.append(f'dbms.relationships[{index}].{field}')
             for field in ('from_entity', 'to_entity'):
                 name = relationship[field]
                 if name and name.casefold() not in entity_names:
@@ -600,61 +577,50 @@ def validate_project_context(raw, expected_submode=None):
                 elif name:
                     relationship[field] = entity_names[name.casefold()]
         if len(dbms['tables']) < 2:
-            response['missing_fields'].append('dbms.tables (at least 2)')
+            missing.append('dbms.tables (at least 2)')
+        created_tables = _created_table_names(dbms['schema_sql'])
+        if not created_tables:
+            missing.append('dbms.schema_sql (must include CREATE TABLE)')
         for index, table in enumerate(dbms['tables']):
             if not table['name']:
-                response['missing_fields'].append(f'dbms.tables[{index}].name')
+                missing.append(f'dbms.tables[{index}].name')
             if not table['columns']:
-                response['missing_fields'].append(f'dbms.tables[{index}].columns')
+                missing.append(f'dbms.tables[{index}].columns')
             for column_index, column in enumerate(table['columns']):
                 for field in ('name', 'data_type'):
                     if not column[field]:
-                        response['missing_fields'].append(
-                            f'dbms.tables[{index}].columns[{column_index}].{field}'
-                        )
-        created_tables = _created_table_names(dbms['schema_sql'])
-        if not created_tables:
-            response['missing_fields'].append('dbms.schema_sql (must include CREATE TABLE)')
-        for index, table in enumerate(dbms['tables']):
-            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', table['name'] or ''):
-                response['missing_fields'].append(f'dbms.tables[{index}].name (valid SQL identifier required)')
+                        missing.append(f'dbms.tables[{index}].columns[{column_index}].{field}')
+            if not _SQL_IDENT_RE.fullmatch(table['name'] or ''):
+                missing.append(f'dbms.tables[{index}].name (valid SQL identifier required)')
             elif table['name'].lower() not in created_tables:
-                response['missing_fields'].append(
-                    f"dbms.schema_sql (missing CREATE TABLE for {table['name']})"
-                )
+                missing.append(f"dbms.schema_sql (missing CREATE TABLE for {table['name']})")
         if not dbms['use_cases']:
-            response['missing_fields'].append('dbms.use_cases')
+            missing.append('dbms.use_cases')
         for index, use_case in enumerate(dbms['use_cases']):
             for field in ('title', 'problem_statement', 'sql', 'output_description'):
                 if not use_case[field]:
-                    response['missing_fields'].append(f'dbms.use_cases[{index}].{field}')
+                    missing.append(f'dbms.use_cases[{index}].{field}')
         if len(dbms['use_cases']) < 5:
-            response['warnings'].append(
+            warnings.append(
                 'Only a few DBMS use cases were supplied. Confirm the required count against the CHO/rubric.'
             )
 
     image_roles = {}
 
     def register_image(filename, role, path):
-        key = filename.replace('\\', '/').split('/')[-1].lower()
+        key = _image_key(filename)
         if not key:
             return
         existing = image_roles.get(key)
         if existing and existing[0] != role:
-            response['errors'].append(
+            errors.append(
                 f'{path} reuses {filename} for {role}; it is already assigned to {existing[0]}.'
             )
         else:
             image_roles[key] = (role, path)
 
-    section_roles = {
-        'design': 'design', 'architecture': 'design', 'methodology': 'design',
-        'result': 'results', 'results': 'results',
-        'erd': 'erd', 'e-r diagram': 'erd',
-        'use_case': 'use_case', 'use case': 'use_case',
-    }
     for index, figure in enumerate(normalized['figures']):
-        role = section_roles.get(figure['section'].lower(), figure['section'].lower())
+        role = _SECTION_ROLES.get(figure['section'].lower(), figure['section'].lower())
         if role == 'use_case' and figure['use_case_id']:
             role = f"use_case:{figure['use_case_id'].lower()}"
         register_image(figure['filename'], role, f'figures[{index}].filename')
@@ -672,16 +638,16 @@ def validate_project_context(raw, expected_submode=None):
                 f'dbms.use_cases[{index}].screenshot_filename',
             )
     if len(image_roles) > MAX_PROJECT_IMAGES:
-        response['errors'].append(
+        errors.append(
             f'Context declares {len(image_roles)} unique images; the export limit is {MAX_PROJECT_IMAGES}.'
         )
 
     if not project['significance']:
-        response['warnings'].append('Project significance is blank; the report fallback will use the supplied facts.')
+        warnings.append('Project significance is blank; the report fallback will use the supplied facts.')
     if not project['architecture']:
-        response['warnings'].append('No architecture description was supplied.')
+        warnings.append('No architecture description was supplied.')
     if normalized['missing_information']:
-        response['warnings'].append(
+        warnings.append(
             f"The collector reported {len(normalized['missing_information'])} unresolved item(s)."
         )
 
@@ -690,12 +656,10 @@ def validate_project_context(raw, expected_submode=None):
         if not _section_is_complete(field, value)
     ]
     if response['generation_needed']:
-        response['warnings'].append(
-            'Blank report prose will be completed by the selected PractiGen model.'
-        )
+        warnings.append('Blank report prose will be completed by the selected PractiGen model.')
 
     response['normalized'] = normalized
-    response['valid'] = not response['errors'] and not response['missing_fields']
+    response['valid'] = not errors and not missing
     return response
 
 
@@ -895,19 +859,7 @@ def build_generation_messages(context, missing_fields, part_index=None, previous
     if not missing_fields:
         return []
 
-    targets = {
-        'abstract': '200-300 words',
-        'introduction_background': '700-1100 words',
-        'introduction_significance': '250-450 words',
-        'problem_definition': '400-700 words',
-        'design_methodology': '800-1300 words',
-        'results_summary': '250-500 words',
-        'introduction': '500-900 words',
-        'erd_description': '300-600 words',
-        'schema_description': '300-600 words',
-        'use_cases_introduction': '150-300 words',
-    }
-    requested = '\n'.join(f'- {field}: {targets[field]}' for field in missing_fields)
+    requested = '\n'.join(f'- {field}: {_SECTION_TARGETS[field]}' for field in missing_fields)
     continuation = ''
     if part_index is not None:
         field = missing_fields[0]
@@ -951,7 +903,7 @@ VALIDATED CONTEXT:
 
 def parse_generated_sections(text, requested_fields, context=None):
     if (requested_fields == ['erd_description'] and context and isinstance(text, str)
-            and not text.lstrip().startswith('{') and not re.match(r'\s*```json\b', text, re.I)):
+            and not text.lstrip().startswith('{') and not _JSON_FENCE_RE.match(text)):
         text = erd_prose(text, context['dbms'])
     if len(requested_fields) == 1 and isinstance(text, str) and not text.lstrip().startswith(('{', '```')):
         field = requested_fields[0]
@@ -974,7 +926,6 @@ def parse_generated_sections(text, requested_fields, context=None):
         value = _clean_text(sections.get(field), f'report_sections.{field}', errors, MAX_SECTION_CHARS)
         if field == 'erd_description' and context:
             value = erd_prose(value, context['dbms'])
-        minimum_words = _minimum_section_words(field)
         if len(value) < MIN_SECTION_CHARS:
             errors.append(
                 f'report_sections.{field} is empty or incomplete. Retry this section.'
