@@ -443,3 +443,28 @@ def test_generate_gate_does_not_alter_content(client, capture, monkeypatch):
     assert data["quality_gate"]["summary"]["needsHumanReview"] is True
     # exactly one LLM call — the gate did not trigger a regeneration
     assert len(capture["calls"]) - baseline == 1
+
+
+@pytest.mark.parametrize("upstream_status,expected_status", [
+    (401, 401),
+    (403, 403),
+    (429, 429),
+    (503, 500),
+])
+def test_llm_http_error_status_mapping_via_endpoint(client, monkeypatch, upstream_status, expected_status):
+    import urllib.error
+    from types import SimpleNamespace
+
+    def fail_http(req, timeout):
+        raise urllib.error.HTTPError(
+            req.full_url, upstream_status, "upstream secret", {}, io.BytesIO(b"secret body"),
+        )
+
+    monkeypatch.setattr(app_module.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=fail_http))
+    r = client.post("/api/generate", json={
+        "aim": "List files", "mode": "os", "api_key": "test-key",
+    })
+    assert r.status_code == expected_status
+    err = r.get_json()["error"]
+    assert f"API error {upstream_status}" in err
+    assert "secret" not in err

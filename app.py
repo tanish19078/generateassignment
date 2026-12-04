@@ -1,14 +1,16 @@
-import json
-import re
-import io
-import time
-import os
 import gzip
-import zipfile
-import traceback
-import uuid
+import io
+import json
+import math
+import os
+import re
+import time
 import urllib.error
 import urllib.request
+import uuid
+import zipfile
+from functools import lru_cache
+from urllib.parse import urlsplit
 from flask import Flask, request, jsonify, send_from_directory, send_file, has_request_context
 from flask_cors import CORS
 from dotenv import load_dotenv
@@ -38,6 +40,7 @@ from project_file import (
 
 
 app = Flask(__name__, static_folder='public', static_url_path='')
+app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024
 CORS(app)
 
 
@@ -106,10 +109,6 @@ class LLMTimeoutError(RuntimeError):
                          'read timeout. Saved work is preserved. Check model availability before retrying.')
 
 
-def llm_timeout_response(error):
-    return jsonify({'error': str(error), **error.details}), 504
-
-
 class LLMTruncatedError(ValueError):
     def __init__(self, metrics):
         self.details = {**metrics, 'code': 'llm_truncated', 'retryable': True, 'auto_retry': False}
@@ -121,8 +120,62 @@ class LLMResponseValidationError(ValueError):
     pass
 
 
+class LLMHTTPError(RuntimeError):
+    def __init__(self, status_code, message):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class NoEndpointRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Credentials must never follow a redirect to a different endpoint.
+        return None
+
+
+@app.errorhandler(LLMConfigurationError)
+@app.errorhandler(DownloadRequestError)
+@app.errorhandler(ProjectContextError)
+@app.errorhandler(ValueError)
+def handle_client_error(error):
+    return jsonify({'error': str(error)}), 400
+
+
+@app.errorhandler(LLMTimeoutError)
+def llm_timeout_response(error):
+    return jsonify({'error': str(error), **error.details}), 504
+
+
+@app.errorhandler(LLMTruncatedError)
 def llm_truncated_response(error):
     return jsonify({'error': str(error), **error.details}), 502
+
+
+@app.errorhandler(LLMResponseValidationError)
+def handle_llm_validation_error(error):
+    return jsonify({'error': str(error), 'code': 'malformed_llm_response', 'retryable': True}), 502
+
+
+@app.errorhandler(LLMHTTPError)
+def handle_llm_http_error(error):
+    status = error.status_code if error.status_code in (401, 403, 429) else 500
+    return jsonify({'error': str(error)}), status
+
+
+@app.errorhandler(RuntimeError)
+def handle_runtime_error(error):
+    return jsonify({'error': str(error)}), 500
+
+
+@app.errorhandler(413)
+def handle_request_too_large(_error):
+    return jsonify({'error': 'Request payload is too large (12 MB limit).'}), 413
+
+
+@app.errorhandler(500)
+def handle_internal_error(error):
+    original = getattr(error, 'original_exception', error)
+    app.logger.exception('Unhandled server error: %s', original)
+    return jsonify({'error': str(original)}), 500
 
 
 def parse_reasoning_budget(value):
@@ -161,11 +214,6 @@ def llm_max_output_tokens(provider_config=None):
     return value
 
 
-@app.errorhandler(LLMConfigurationError)
-def llm_configuration_error(error):
-    return jsonify({'error': str(error)}), 400
-
-
 def get_provider_keys(provider_config, submitted_key):
     # A submitted key is scoped to this request; never silently change credentials.
     if submitted_key:
@@ -175,7 +223,6 @@ def get_provider_keys(provider_config, submitted_key):
 
 
 def normalize_endpoint(value):
-    from urllib.parse import urlsplit
     value = str(value or '').strip().rstrip('/')
     parsed = urlsplit(value)
     local = parsed.hostname in ('localhost', '127.0.0.1', '::1') and not os.getenv('VERCEL')
@@ -279,10 +326,6 @@ def create_chat_completion(provider_key, api_key, model, messages, temperature=0
         headers['Authorization'] = f'Bearer {api_key}'
     req = urllib.request.Request(config['base_url'] + '/chat/completions',
                                  data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
-    class NoEndpointRedirects(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            # Credentials must never follow a redirect to a different endpoint.
-            return None
 
     timeout = llm_timeout_seconds()
     started = time.monotonic()
@@ -321,7 +364,10 @@ def create_chat_completion(provider_key, api_key, model, messages, temperature=0
     except urllib.error.HTTPError as err:
         diagnostic['http_status'] = err.code
         # Do not echo provider bodies, which can contain credentials or private prompts.
-        raise RuntimeError(f"{config['label']} API error {err.code}. Check the endpoint, model and key; retry if rate limited.") from err
+        raise LLMHTTPError(
+            err.code,
+            f"{config['label']} API error {err.code}. Check the endpoint, model and key; retry if rate limited.",
+        ) from err
     except urllib.error.URLError as err:
         if isinstance(err.reason, TimeoutError):
             diagnostic['error'] = 'llm_timeout'
@@ -350,18 +396,40 @@ def run_completion(messages, provider, model, provider_config, api_keys, tempera
     return create_chat_completion(target, (api_keys or [''])[0], model, messages, **options)
 
 
+_SECTION_TAGS = ('CONCEPT', 'CODE', 'PROCEDURE', 'OUTPUT', 'CAPTION')
+_SECTION_TAG_ALT = '|'.join(_SECTION_TAGS)
+_SECTION_PATTERNS = {
+    t: (
+        re.compile(rf"\[{t}\](.*?)(?=\[(?:{_SECTION_TAG_ALT})\]|$)", re.DOTALL | re.IGNORECASE),
+        re.compile(
+            rf"(?:\*\*|##\s*)?{t}(?:\*\*|:)?\s*\n(.*?)(?=\n(?:\*\*|##\s*)?(?:{_SECTION_TAG_ALT})(?:\*\*|:)?\s*\n|\Z)",
+            re.DOTALL | re.IGNORECASE,
+        ),
+    )
+    for t in _SECTION_TAGS
+}
+_NEG_DEF_RE = re.compile(r'(?<!\w)def\s+[A-Za-z_]\w*\s*\(')
+_NEG_PRINT_RE = re.compile(r'(?<![.\w])print\s*\(')
+_CODE_FENCE_RE = re.compile(r'```[a-zA-Z]*')
+_SHELL_SCRIPT_RE = re.compile(r'\bshell\s+script\b', re.IGNORECASE)
+
+
 def extract_section(tag, text):
     """Extract a [TAG] section from an LLM response. Returns None when the tag is absent."""
     text = text or ''
-    pattern = rf"\[{tag}\](.*?)(?=\[(?:CONCEPT|CODE|PROCEDURE|OUTPUT|CAPTION)\]|$)"
-    match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
-
-    if match:
-        return match.group(1).strip()
-
-    pattern_fallback = rf"(?:\*\*|##\s*)?{tag}(?:\*\*|:)?\s*\n(.*?)(?=\n(?:\*\*|##\s*)?(?:CONCEPT|CODE|PROCEDURE|OUTPUT|CAPTION)(?:\*\*|:)?\s*\n|\Z)"
-    match_fallback = re.search(pattern_fallback, text, re.DOTALL | re.IGNORECASE)
-    return match_fallback.group(1).strip() if match_fallback else None
+    key = tag.upper()
+    patterns = _SECTION_PATTERNS.get(key)
+    if patterns is None:
+        patterns = (
+            re.compile(rf"\[{tag}\](.*?)(?=\[(?:{_SECTION_TAG_ALT})\]|$)", re.DOTALL | re.IGNORECASE),
+            re.compile(
+                rf"(?:\*\*|##\s*)?{tag}(?:\*\*|:)?\s*\n(.*?)(?=\n(?:\*\*|##\s*)?(?:{_SECTION_TAG_ALT})(?:\*\*|:)?\s*\n|\Z)",
+                re.DOTALL | re.IGNORECASE,
+            ),
+        )
+        _SECTION_PATTERNS[key] = patterns
+    match = patterns[0].search(text) or patterns[1].search(text)
+    return match.group(1).strip() if match else None
 
 
 LANGUAGE_MARKERS = {
@@ -377,9 +445,9 @@ LANGUAGE_MARKERS = {
 def _marker_matches(marker, code, is_negative=False):
     """Match a language marker against `code`, avoiding substring false positives on negatives."""
     if is_negative and marker == 'def ':
-        return bool(re.search(r'(?<!\w)def\s+[A-Za-z_]\w*\s*\(', code))
+        return bool(_NEG_DEF_RE.search(code))
     if is_negative and marker == 'print(':
-        return bool(re.search(r'(?<![.\w])print\s*\(', code))
+        return bool(_NEG_PRINT_RE.search(code))
     return marker in code
 
 
@@ -474,11 +542,6 @@ JEV_DECISION_LABELS = {
     'needsRegeneration': 'Worth regenerating',
     'needsStudentClarification': 'Aim is vague',
 }
-
-
-def jev_is_configured():
-    """True when a server-side OpenRouter key is available for the gate."""
-    return bool(os.getenv('OPENROUTER_API_KEY', '').strip())
 
 
 def build_jev_state(aim, mode, target_language, result):
@@ -595,7 +658,7 @@ def run_jev_quality_gate(aim, mode, target_language, result):
     except Exception as err:  # noqa: BLE001 — advisory gate must never break generation
         # Deliberately broad: a bad payload, DNS failure, 5xx, timeout or an
         # unexpected response shape must all read as "no advice available".
-        print(f"Jev quality gate unavailable: {type(err).__name__}: {err}")
+        app.logger.debug("Jev quality gate unavailable: %s: %s", type(err).__name__, err)
         return {'enabled': True, 'status': 'unavailable', 'reason': f'{type(err).__name__}: {err}'}
 
 
@@ -633,7 +696,7 @@ def detect_mode_and_language(aim):
     if not detected_lang and identify_cn_experiment(aim_text):
         return {'mode': 'cn', 'code_language': None}
 
-    is_shell = bool(re.search(r'\bshell\s+script\b', aim_text, re.IGNORECASE))
+    is_shell = bool(_SHELL_SCRIPT_RE.search(aim_text))
     has_os_cue = bool(_OS_CUES.search(aim_text))
 
     # A program in a specific high-level language => general coding mode.
@@ -714,7 +777,7 @@ CRITICAL — Terminal output rules:
 - The Output section for each step MUST start with the prompt and the command being typed on the FIRST line, then show the result below it. Do NOT add an extra prompt line at the end.
 - Use this prompt: {terminal_user}@{terminal_host}:~$
 - For root: root@{terminal_host}:~#
-- Real permissions, real file sizes, real dates (Feb-Mar 2026), real PIDs, real kernel (6.1.0-18-amd64)
+- Real permissions, real file sizes, real dates ({time.strftime('%b %Y')}), real PIDs, real kernel (6.1.0-18-amd64)
 - No placeholders, no "...", no skipped output
 - Each step's output must be realistic and complete
 
@@ -821,20 +884,17 @@ def parse_generation_text(text, mode, target_language=''):
 
     if mode == 'os':
         procedure = extract_section("PROCEDURE", text) or "No procedure provided."
-        procedure = re.sub(r'```[a-zA-Z]*', '', procedure).replace('```', '').strip()
+        procedure = _CODE_FENCE_RE.sub('', procedure).strip()
         steps = parse_steps(procedure)
         result['steps'] = steps
-        result['code'] = '\n\n'.join([f"Step {s['num']}: {s['explanation']}\n{s['command']}" for s in steps])
-        result['output'] = '\n\n'.join([s['output'] for s in steps if s['output']])
+        result['code'] = '\n\n'.join(f"Step {s['num']}: {s['explanation']}\n{s['command']}" for s in steps)
+        result['output'] = '\n\n'.join(s['output'] for s in steps if s['output'])
     else:
         code = extract_section("CODE", text) or ""
         output_part = extract_section("OUTPUT", text) or "No output provided."
 
-        code = re.sub(r'```[a-zA-Z]*', '', code).replace('```', '').strip()
-        output_part = re.sub(r'```', '', output_part).strip()
-
-        result['code'] = code
-        result['output'] = output_part
+        result['code'] = _CODE_FENCE_RE.sub('', code).strip()
+        result['output'] = _CODE_FENCE_RE.sub('', output_part).strip()
 
     return result
 
@@ -856,27 +916,20 @@ def api_cn_catalog():
 
 @app.route('/api/cn/plan', methods=['POST'])
 def api_cn_plan():
-    try:
-        data = request.get_json() or {}
-        result = build_cn_experiment(data.get('aim', ''), data.get('student'))
-        return jsonify(result)
-    except ValueError as err:
-        return jsonify({'error': str(err)}), 400
+    data = request.get_json() or {}
+    return jsonify(build_cn_experiment(data.get('aim', ''), data.get('student')))
 
 
 # ==================== API: Project File ====================
 @app.route('/api/project/prompt/<submode>', methods=['GET'])
 def api_project_prompt(submode):
-    try:
-        submode = str(submode or '').strip().lower()
-        return jsonify({
-            'schema_version': 1,
-            'submode': submode,
-            'prompt': build_collector_prompt(submode),
-            'report_format': get_project_report_format(submode),
-        })
-    except (ProjectContextError, LLMConfigurationError) as err:
-        return jsonify({'error': str(err)}), 400
+    submode = str(submode or '').strip().lower()
+    return jsonify({
+        'schema_version': 1,
+        'submode': submode,
+        'prompt': build_collector_prompt(submode),
+        'report_format': get_project_report_format(submode),
+    })
 
 
 @app.route('/api/project/validate', methods=['POST'])
@@ -885,8 +938,7 @@ def api_project_validate():
     if not isinstance(data, dict):
         return jsonify({'error': 'A JSON request object is required.'}), 400
     submode = str(data.get('submode') or '').strip().lower()
-    result = validate_project_context(data.get('context'), submode)
-    return jsonify(result)
+    return jsonify(validate_project_context(data.get('context'), submode))
 
 
 @app.route('/api/project/section', methods=['POST'])
@@ -899,17 +951,14 @@ def api_project_generate():
         submode = str(data.get('submode') or '').strip().lower()
         validation = validate_project_context(data.get('context'), submode)
         if not validation['valid']:
-            issues = validation['errors'] + validation['missing_fields']
-            return jsonify({
-                'error': 'The project context is incomplete.',
-                **validation,
-            }), 400
+            return jsonify({'error': 'The project context is incomplete.', **validation}), 400
 
         context = validation['normalized']
         part_index = data.get('part_index')
         previous_parts = data.get('previous_parts', [])
         part_count = None
-        if part_index is not None and not request.path.endswith('/section'):
+        is_section = request.path.endswith('/section')
+        if part_index is not None and not is_section:
             raise ProjectContextError('Part requests must use /api/project/section.')
         missing = validation['generation_needed']
         generated = {}
@@ -921,7 +970,7 @@ def api_project_generate():
                 generated.update(parse_project_generated_sections(
                     json.dumps({'report_sections': {field: completed[field]}}), [field], context=context))
 
-        if request.path.endswith('/section'):
+        if is_section:
             field = data.get('section')
             if not isinstance(field, str) or field not in context['report_sections']:
                 raise ProjectContextError('Choose a valid report section to generate.')
@@ -952,11 +1001,11 @@ def api_project_generate():
                                   temperature=0.25, top_p=0.9,
                                   max_tokens=llm_max_output_tokens(provider_config))
             generated.update(parse_project_generated_sections(text, requested, context=context))
-        if request.path.endswith('/section'):
+        if is_section:
+            body = {'section': field, 'text': generated[field]}
             if part_count is not None:
-                return jsonify({'section': field, 'text': generated[field],
-                                'part_index': part_index, 'part_count': part_count})
-            return jsonify({'section': field, 'text': generated[field]})
+                body.update(part_index=part_index, part_count=part_count)
+            return jsonify(body)
 
         report = build_project_report(context, generated, missing)
         return jsonify({
@@ -964,24 +1013,8 @@ def api_project_generate():
             'warnings': validation['warnings'],
             'generated_sections': missing,
         })
-    except (ProjectContextError, LLMConfigurationError) as err:
-        return jsonify({'error': str(err)}), 400
     except ProjectGenerationError as err:
         return jsonify({'error': str(err)}), 502
-    except LLMTruncatedError as err:
-        return llm_truncated_response(err)
-    except LLMTimeoutError as err:
-        return llm_timeout_response(err)
-    except Exception as err:
-        error_msg = str(err)
-        status_code = 500
-        if '401' in error_msg or 'authentication' in error_msg.lower():
-            status_code = 401
-        elif '403' in error_msg:
-            status_code = 403
-        elif '429' in error_msg or 'rate limit' in error_msg.lower():
-            status_code = 429
-        return jsonify({'error': error_msg}), status_code
 
 
 @app.route('/api/project/preview', methods=['POST'])
@@ -990,23 +1023,22 @@ def api_project_preview():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'A JSON request object is required.'}), 400
-    try:
-        report = canonicalize_project_report(data.get('report'))
-        return jsonify({'report': report})
-    except (ProjectContextError, ProjectGenerationError) as err:
-        return jsonify({'error': str(err)}), 400
+    return jsonify({'report': canonicalize_project_report(data.get('report'))})
+
+
+_FILENAME_BAD_CHARS_RE = re.compile(r'[^A-Za-z0-9 _.-]+')
+_FILENAME_SEP_RE = re.compile(r'[\s.]+')
+_STUDENT_NAME_BAD_RE = re.compile(r'[^A-Za-z0-9_-]+')
+_DASH_SEP_RE = re.compile(r'\n\s*-{3,}\s*\n')
 
 
 def safe_export_filename(value, fallback, extension='.docx', default_stem='Generated_File'):
     ext = extension if extension.startswith('.') else f'.{extension}'
-    raw = str(value or '').replace('\\', '/')
-    name = os.path.basename(raw).strip()
-    if not name:
-        name = fallback
+    name = os.path.basename(str(value or '').replace('\\', '/')).strip() or fallback
     if name.lower().endswith(ext.lower()):
         name = name[:-len(ext)]
-    name = re.sub(r'[^A-Za-z0-9 _.-]+', '', name).strip(' ._-')
-    name = re.sub(r'[\s.]+', '_', name)[:100] or default_stem
+    name = _FILENAME_BAD_CHARS_RE.sub('', name).strip(' ._-')
+    name = _FILENAME_SEP_RE.sub('_', name)[:100] or default_stem
     return name + ext
 
 
@@ -1016,103 +1048,78 @@ def safe_project_filename(value, fallback):
 
 @app.route('/api/project/download', methods=['POST'])
 def api_project_download():
-    try:
-        data = read_download_payload()
-        if not isinstance(data, dict):
-            raise ProjectContextError('No project report data was received for export.')
-        submode = str(data.get('submode') or '').strip().lower()
-        report = canonicalize_project_report(data.get('report'), submode)
-        output_filename = safe_project_filename(
-            data.get('output_filename'),
-            f"{report['title']}_{submode}_project_report.docx",
-        )
-        file_buf = build_project_document(report, data.get('images'))
-        return send_file(
-            file_buf,
-            mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            as_attachment=True,
-            download_name=output_filename,
-        )
-    except (DownloadRequestError, ProjectContextError, ValueError) as err:
-        return jsonify({'error': str(err)}), 400
-    except Exception as err:
-        print(f"CRITICAL PROJECT EXPORT ERROR: {traceback.format_exc()}")
-        return jsonify({'error': f'Project export failed: {str(err)}'}), 500
+    data = read_download_payload()
+    if not isinstance(data, dict):
+        raise ProjectContextError('No project report data was received for export.')
+    submode = str(data.get('submode') or '').strip().lower()
+    report = canonicalize_project_report(data.get('report'), submode)
+    output_filename = safe_project_filename(
+        data.get('output_filename'),
+        f"{report['title']}_{submode}_project_report.docx",
+    )
+    file_buf = build_project_document(report, data.get('images'))
+    return send_file(
+        file_buf,
+        mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        as_attachment=True,
+        download_name=output_filename,
+    )
+
+
+def _split_aims(text, separator='---'):
+    pattern = r'\n\s*' + re.escape(separator) + r'+\s*\n'
+    return [b.strip() for b in re.split(pattern, text) if b.strip()]
 
 
 # ==================== API: Parse Aims ====================
 @app.route('/api/parse', methods=['POST'])
 def api_parse():
-    try:
-        data = request.get_json()
-        text = data.get('text', '')
-        separator = data.get('separator', '---')
-
-        pattern = r'\n\s*' + re.escape(separator) + r'+\s*\n'
-        aim_blocks = re.split(pattern, text)
-        aims = [b.strip() for b in aim_blocks if b.strip()]
-
-        return jsonify({'aims': aims})
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    data = request.get_json(silent=True) or {}
+    return jsonify({'aims': _split_aims(data.get('text', ''), data.get('separator', '---'))})
 
 
 # ==================== STEP PARSING (OS MODE) ====================
+_STEP_FORMAT_RE = re.compile(r'Step\s+\d+\s*[:.]\s', re.IGNORECASE)
+_STEP_SPLIT_RE = re.compile(r'(?=Step\s+\d+\s*[:.]\s)', re.IGNORECASE)
+_STEP_HEADER_RE = re.compile(r'Step\s+(\d+)\s*[:.]\s*(.*?)(?:\n)', re.IGNORECASE)
+_NUM_SPLIT_RE = re.compile(r'(?:^|\n)(?=\d+\.\s)')
+_NUM_HEADER_RE = re.compile(r'(\d+)\.\s*(.*?)(?:\n)')
+_BOLD_MD_RE = re.compile(r'\*\*([^*]*)\*\*')
+_PROMPT_DOLLAR_RE = re.compile(r'^\$\s*', re.MULTILINE)
+_OUTPUT_SPLIT_PATTERNS = (
+    re.compile(r'\n\s*\*{0,2}Output\*{0,2}\s*:\s*\n', re.IGNORECASE),
+    re.compile(r'\n\s*\*{0,2}Output\*{0,2}\s*:\s*', re.IGNORECASE),
+    re.compile(r'\*{0,2}Output\*{0,2}\s*:\s*\n', re.IGNORECASE),
+)
+
+
 def parse_steps(procedure_text):
     """Parse the procedure text into individual steps with explanation, command, and output.
     Handles both 'Step N:' format and 'N.' numbered list format from the LLM."""
     steps = []
-
-    has_step_format = bool(re.search(r'Step\s+\d+\s*[:.]\s', procedure_text, re.IGNORECASE))
-
-    if has_step_format:
-        split_pat = r'(?=Step\s+\d+\s*[:.]\s)'
-        header_pat = r'Step\s+(\d+)\s*[:.]\s*(.*?)(?:\n)'
+    if _STEP_FORMAT_RE.search(procedure_text):
+        split_re, header_re = _STEP_SPLIT_RE, _STEP_HEADER_RE
     else:
-        split_pat = r'(?:^|\n)(?=\d+\.\s)'
-        header_pat = r'(\d+)\.\s*(.*?)(?:\n)'
+        split_re, header_re = _NUM_SPLIT_RE, _NUM_HEADER_RE
 
-    step_blocks = re.split(split_pat, procedure_text, flags=re.IGNORECASE)
-    step_blocks = [b.strip() for b in step_blocks if b.strip()]
-
-    print(f"DEBUG parse_steps: {len(step_blocks)} blocks (format: {'Step N' if has_step_format else 'N.'})")
-
-    for idx, block in enumerate(step_blocks):
-        header_match = re.match(header_pat, block, re.IGNORECASE)
+    for block in (b.strip() for b in split_re.split(procedure_text) if b.strip()):
+        header_match = header_re.match(block)
         if not header_match:
-            print(f"DEBUG: Block {idx} no header: {block[:80]}...")
             continue
 
         step_num = int(header_match.group(1))
-        explanation = header_match.group(2).strip()
-        explanation = re.sub(r'\*\*([^*]*)\*\*', r'\1', explanation)
-        explanation = explanation.rstrip(':').strip()
-
+        explanation = _BOLD_MD_RE.sub(r'\1', header_match.group(2).strip()).rstrip(':').strip()
         rest = block[header_match.end():]
 
         output_part = ''
         command_part = rest.strip()
-
-        for pattern in [
-            r'\n\s*\*{0,2}Output\*{0,2}\s*:\s*\n',
-            r'\n\s*\*{0,2}Output\*{0,2}\s*:\s*',
-            r'\*{0,2}Output\*{0,2}\s*:\s*\n',
-        ]:
-            parts = re.split(pattern, rest, maxsplit=1, flags=re.IGNORECASE)
+        for out_re in _OUTPUT_SPLIT_PATTERNS:
+            parts = out_re.split(rest, maxsplit=1)
             if len(parts) == 2:
-                command_part = parts[0].strip()
-                output_part = parts[1].strip()
+                command_part, output_part = parts[0].strip(), parts[1].strip()
                 break
-        else:
-            print(f"DEBUG: Step {step_num} no Output: delimiter")
 
-        command_part = re.sub(r'^\$\s*', '', command_part, flags=re.MULTILINE)
-        command_part = re.sub(r'\*\*([^*]*)\*\*', r'\1', command_part)
-
-        print(f"DEBUG: Step {step_num} cmd:{len(command_part)} out:{len(output_part)}")
-
+        command_part = _BOLD_MD_RE.sub(r'\1', _PROMPT_DOLLAR_RE.sub('', command_part))
         steps.append({
             'num': step_num,
             'explanation': explanation,
@@ -1121,99 +1128,63 @@ def parse_steps(procedure_text):
         })
 
     if not steps:
-        print(f"DEBUG: No steps! Text: {procedure_text[:200]}...")
         steps = [{'num': 1, 'explanation': 'Execute the procedure', 'command': procedure_text, 'output': ''}]
-
     return steps
 
 
 # ==================== API: Generate Content ====================
 @app.route('/api/generate', methods=['POST'])
 def api_generate():
-    try:
-        data = request.get_json()
-        aim = data.get('aim', '')
-        mode = data.get('mode', 'general')
-        if mode == 'coding':  # frontend label → backend language-locked mode
-            mode = 'general'
-        target_language = data.get('code_language', '').strip()
-        variation_seed = str(data.get('variation_seed', '') or '').strip()
-        auto_detect = bool(data.get('auto_detect', False)) or mode == 'auto'
+    data = request.get_json(silent=True) or {}
+    aim = data.get('aim', '')
+    mode = data.get('mode', 'general')
+    if mode == 'coding':  # frontend label → backend language-locked mode
+        mode = 'general'
+    target_language = data.get('code_language', '').strip()
+    variation_seed = str(data.get('variation_seed', '') or '').strip()
+    auto_detect = bool(data.get('auto_detect', False)) or mode == 'auto'
 
-        # Phase 3 — per-experiment auto-detect of mode + language from the aim text.
-        if auto_detect:
-            detected = detect_mode_and_language(aim)
-            mode = detected['mode']
-            if detected['code_language']:
-                target_language = detected['code_language']
+    # Phase 3 — per-experiment auto-detect of mode + language from the aim text.
+    if auto_detect:
+        detected = detect_mode_and_language(aim)
+        mode = detected['mode']
+        if detected['code_language']:
+            target_language = detected['code_language']
 
-        if mode == 'cn':
-            result = build_cn_experiment(aim, data.get('student'))
-            return jsonify(cn_with_previews(result))
+    if mode == 'cn':
+        return jsonify(cn_with_previews(build_cn_experiment(aim, data.get('student'))))
 
-        if mode in ('general', 'language') and not target_language:
-            raise ValueError("Code language is required for General Coding mode.")
+    if mode in ('general', 'language') and not target_language:
+        raise ValueError("Code language is required for General Coding mode.")
 
-        terminal_user = data.get('terminal_user', 'student')
-        if not terminal_user.strip():
-            terminal_user = 'student'
+    terminal_user = (data.get('terminal_user') or 'student').strip() or 'student'
+    terminal_host = (data.get('terminal_host') or 'kali').strip() or 'kali'
 
-        terminal_host = data.get('terminal_host', 'kali')
-        if not terminal_host.strip():
-            terminal_host = 'kali'
+    provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(data)
+    messages = build_messages(mode, aim, target_language, terminal_user, terminal_host, variation_seed)
+    text = run_completion(
+        messages, provider, model, selected_provider_config, selected_api_keys,
+        temperature=0.7, top_p=0.9,
+    )
 
-        provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(data)
+    result = parse_generation_text(text, mode, target_language)
+    validate_generation_result(mode, result.get('code'), result.get('concept'))
 
-        messages = build_messages(
-            mode, aim, target_language, terminal_user, terminal_host, variation_seed
-        )
+    # A correction must be a new frontend attempt, not a second AI call
+    # inside the same serverless request.
+    if mode in ('general', 'language') and target_language:
+        if not validate_code_language(result.get('code', ''), target_language):
+            return jsonify({'error': f'The model returned the wrong code language (expected {target_language}). Retry this experiment.',
+                            'code': 'wrong_code_language', 'retryable': True}), 502
 
-        text = run_completion(
-            messages, provider, model, selected_provider_config, selected_api_keys,
-            temperature=0.7, top_p=0.9,
-        )
+    # Advisory quality gate — on by default, opt out with jev_quality_gate:false.
+    if data.get('jev_quality_gate', True):
+        try:
+            result['quality_gate'] = run_jev_quality_gate(aim, mode, target_language, result)
+        except Exception as gate_error:  # noqa: BLE001 — advisory only
+            app.logger.debug("Jev quality gate skipped: %s: %s", type(gate_error).__name__, gate_error)
 
-        result = parse_generation_text(text, mode, target_language)
-        validate_generation_result(mode, result.get('code'), result.get('concept'))
-
-        # A correction must be a new frontend attempt, not a second AI call
-        # inside the same serverless request.
-        if mode in ('general', 'language') and target_language:
-            if not validate_code_language(result.get('code', ''), target_language):
-                return jsonify({'error': f'The model returned the wrong code language (expected {target_language}). Retry this experiment.',
-                                'code': 'wrong_code_language', 'retryable': True}), 502
-
-        # Advisory quality gate — on by default, opt out with jev_quality_gate:false.
-        # `result` is already parsed and validated here, so the gate can only add
-        # commentary. The extra try/except is belt-and-braces: even a bug inside
-        # the gate itself must not fail an otherwise good generation.
-        if data.get('jev_quality_gate', True):
-            try:
-                result['quality_gate'] = run_jev_quality_gate(aim, mode, target_language, result)
-            except Exception as gate_error:  # noqa: BLE001 — advisory only
-                print(f"Jev quality gate skipped: {type(gate_error).__name__}: {gate_error}")
-
-        return jsonify(result)
-    except LLMTruncatedError as err:
-        return llm_truncated_response(err)
-    except LLMTimeoutError as err:
-        return llm_timeout_response(err)
-    except LLMResponseValidationError as err:
-        return jsonify({'error': str(err), 'code': 'malformed_llm_response', 'retryable': True}), 502
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        error_msg = str(e)
-        status_code = 500
-        if "401" in error_msg or "Invalid API Key" in error_msg or "Authentication" in error_msg:
-            status_code = 401
-        elif "403" in error_msg:
-            status_code = 403
-        elif "429" in error_msg or "Rate limit" in error_msg:
-            status_code = 429
-        return jsonify({'error': error_msg}), status_code
+    return jsonify(result)
 
 
 # ==================== API: Refine Experiment (Bug 3) ====================
@@ -1261,192 +1232,148 @@ RULES:
 
 @app.route('/api/refine', methods=['POST'])
 def api_refine():
-    try:
-        data = request.get_json()
-        aim = data.get('aim', '')
-        change_request = data.get('change_request', '')
-        if not change_request.strip():
-            raise ValueError("A change request is required to refine an experiment.")
+    data = request.get_json(silent=True) or {}
+    aim = data.get('aim', '')
+    change_request = data.get('change_request', '')
+    if not change_request.strip():
+        raise ValueError("A change request is required to refine an experiment.")
 
-        if data.get('mode') == 'cn':
-            return jsonify({'error': 'CN recipes use a consistent network plan. Change the aim or student details and regenerate.'}), 400
+    if data.get('mode') == 'cn':
+        return jsonify({'error': 'CN recipes use a consistent network plan. Change the aim or student details and regenerate.'}), 400
 
-        existing_code = data.get('existing_code', '')
-        existing_concept = data.get('existing_concept', '')
-        existing_output = data.get('existing_output', '')
+    mode = data.get('mode', 'general')
+    if mode == 'coding':
+        mode = 'general'
+    target_language = data.get('code_language', '').strip()
+    terminal_user = (data.get('terminal_user') or 'student').strip() or 'student'
+    terminal_host = (data.get('terminal_host') or 'kali').strip() or 'kali'
 
-        mode = data.get('mode', 'general')
-        if mode == 'coding':
-            mode = 'general'
-        target_language = data.get('code_language', '').strip()
+    provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(data)
+    messages = build_refine_messages(
+        mode, aim, change_request,
+        data.get('existing_concept', ''), data.get('existing_code', ''), data.get('existing_output', ''),
+        target_language, terminal_user, terminal_host,
+    )
 
-        terminal_user = (data.get('terminal_user') or 'student').strip() or 'student'
-        terminal_host = (data.get('terminal_host') or 'kali').strip() or 'kali'
+    # Lower temperature keeps the edit minimal and targeted.
+    text = run_completion(
+        messages, provider, model, selected_provider_config, selected_api_keys,
+        temperature=0.3, top_p=0.9,
+    )
 
-        provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(data)
-
-        messages = build_refine_messages(
-            mode, aim, change_request, existing_concept, existing_code, existing_output,
-            target_language, terminal_user, terminal_host,
-        )
-
-        # Lower temperature keeps the edit minimal and targeted.
-        text = run_completion(
-            messages, provider, model, selected_provider_config, selected_api_keys,
-            temperature=0.3, top_p=0.9,
-        )
-
-        result = parse_generation_text(text, mode, target_language)
-        validate_generation_result(mode, result.get('code'), result.get('concept'))
-        result['aim'] = aim  # preserve the original aim, not the change request
-        return jsonify(result)
-    except LLMTruncatedError as err:
-        return llm_truncated_response(err)
-    except LLMTimeoutError as err:
-        return llm_timeout_response(err)
-    except LLMResponseValidationError as err:
-        return jsonify({'error': str(err), 'code': 'malformed_llm_response', 'retryable': True}), 502
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        error_msg = str(e)
-        status_code = 500
-        if "401" in error_msg or "Authentication" in error_msg:
-            status_code = 401
-        elif "429" in error_msg or "Rate limit" in error_msg:
-            status_code = 429
-        return jsonify({'error': error_msg}), status_code
+    result = parse_generation_text(text, mode, target_language)
+    validate_generation_result(mode, result.get('code'), result.get('concept'))
+    result['aim'] = aim  # preserve the original aim, not the change request
+    return jsonify(result)
 
 
 # ==================== API: Auto-Detect Mode + Language (Phase 3) ====================
 @app.route('/api/detect', methods=['POST'])
 def api_detect():
-    try:
-        data = request.get_json() or {}
-        aims = data.get('aims')
-        if aims is None:
-            text = data.get('text', '')
-            separator = data.get('separator', '---')
-            pattern = r'\n\s*' + re.escape(separator) + r'+\s*\n'
-            aims = [b.strip() for b in re.split(pattern, text) if b.strip()]
-
-        detections = [
-            {'aim': aim, **detect_mode_and_language(aim)}
-            for aim in aims
-        ]
-        return jsonify({'detections': detections})
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    data = request.get_json(silent=True) or {}
+    aims = data.get('aims')
+    if aims is None:
+        aims = _split_aims(data.get('text', ''), data.get('separator', '---'))
+    return jsonify({'detections': [{'aim': aim, **detect_mode_and_language(aim)} for aim in aims]})
 
 
 # ==================== API: Extract Aims from Syllabus PDF (Phase 3) ====================
 @app.route('/api/extract-aims', methods=['POST'])
 def api_extract_aims():
+    upload = request.files.get('file')
+    if upload is None or not upload.filename:
+        return jsonify({'error': 'No PDF file uploaded.'}), 400
+    if not upload.filename.lower().endswith('.pdf'):
+        return jsonify({'error': 'Only .pdf files are supported.'}), 400
+
     try:
-        upload = request.files.get('file')
-        if upload is None or not upload.filename:
-            return jsonify({'error': 'No PDF file uploaded.'}), 400
-        if not upload.filename.lower().endswith('.pdf'):
-            return jsonify({'error': 'Only .pdf files are supported.'}), 400
+        from pypdf import PdfReader
+    except ImportError:
+        return jsonify({'error': 'PDF support is unavailable on this server (pypdf not installed).'}), 400
 
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            return jsonify({'error': 'PDF support is unavailable on this server (pypdf not installed).'}), 400
+    try:
+        reader = PdfReader(upload.stream)
+        raw_text = '\n'.join((page.extract_text() or '') for page in reader.pages).strip()
+    except Exception as pdf_err:
+        return jsonify({'error': f'Could not read PDF: {pdf_err}'}), 400
 
-        try:
-            reader = PdfReader(upload.stream)
-            raw_text = '\n'.join((page.extract_text() or '') for page in reader.pages)
-        except Exception as pdf_err:
-            return jsonify({'error': f'Could not read PDF: {pdf_err}'}), 400
+    if not raw_text:
+        return jsonify({'error': 'No extractable text found in the PDF (it may be scanned images).'}), 400
 
-        raw_text = raw_text.strip()
-        if not raw_text:
-            return jsonify({'error': 'No extractable text found in the PDF (it may be scanned images).'}), 400
+    # Truncate to keep the LLM prompt within sane limits.
+    raw_text = raw_text[:12000]
+    provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(request.form)
 
-        # Truncate to keep the LLM prompt within sane limits.
-        raw_text = raw_text[:12000]
+    messages = [
+        {'role': 'system', 'content': (
+            "You extract a clean list of practical/experiment aims from messy university "
+            "syllabus text. Output ONLY the aims, one per line, each starting with no numbering "
+            "or bullet, separated by a line containing exactly ---. No commentary."
+        )},
+        {'role': 'user', 'content': (
+            "Extract every distinct experiment/practical aim from this syllabus text. "
+            "Return them separated by lines containing only ---.\n\n" + raw_text
+        )},
+    ]
 
-        provider, model, selected_provider_config, selected_api_keys = resolve_llm_config(request.form)
+    text = run_completion(
+        messages, provider, model, selected_provider_config, selected_api_keys,
+        temperature=0.2, top_p=0.9,
+    )
 
-        messages = [
-            {'role': 'system', 'content': (
-                "You extract a clean list of practical/experiment aims from messy university "
-                "syllabus text. Output ONLY the aims, one per line, each starting with no numbering "
-                "or bullet, separated by a line containing exactly ---. No commentary."
-            )},
-            {'role': 'user', 'content': (
-                "Extract every distinct experiment/practical aim from this syllabus text. "
-                "Return them separated by lines containing only ---.\n\n" + raw_text
-            )},
-        ]
+    aims = [a.strip(' \t\r\n-•.').strip() for a in _DASH_SEP_RE.split(text)]
+    aims = [a for a in aims if a and len(a) > 4]
+    if not aims:
+        aims = [line.strip(' \t\r\n-•.') for line in text.splitlines() if len(line.strip()) > 8]
 
-        text = run_completion(
-            messages, provider, model, selected_provider_config, selected_api_keys,
-            temperature=0.2, top_p=0.9,
-        )
-
-        aims = [a.strip(' \t\r\n-•.').strip() for a in re.split(r'\n\s*-{3,}\s*\n', text)]
-        aims = [a for a in aims if a and len(a) > 4]
-        if not aims:
-            aims = [line.strip(' \t\r\n-•.') for line in text.splitlines() if len(line.strip()) > 8]
-
-        return jsonify({'aims': aims, 'text': '\n---\n'.join(aims)})
-    except LLMTruncatedError as err:
-        return llm_truncated_response(err)
-    except LLMTimeoutError as err:
-        return llm_timeout_response(err)
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    return jsonify({'aims': aims, 'text': '\n---\n'.join(aims)})
 
 
 # ==================== API: Download .docx ====================
-def set_font(paragraph, font_name='Times New Roman', size=12, bold=False):
-    for run in paragraph.runs:
-        run.font.name = font_name
-        run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
-        run.font.size = Pt(size)
-        run.bold = bold
+def _style_run(run, font_name='Times New Roman', size=12, bold=False):
+    run.font.name = font_name
+    run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
+    run.font.size = Pt(size)
+    run.bold = bold
+    return run
+
+
+def _body_alignment(text):
+    return (
+        WD_ALIGN_PARAGRAPH.LEFT
+        if (any(c in text for c in ('*', '•', '·')) or '  ' in text)
+        else WD_ALIGN_PARAGRAPH.JUSTIFY
+    )
 
 
 def add_bold_para(doc, text, font_name='Times New Roman', size=12, align=None):
     p = doc.add_paragraph()
     if align:
         p.alignment = align
-    run = p.add_run(text)
-    run.bold = True
-    set_font(p, font_name=font_name, size=size, bold=True)
+    _style_run(p.add_run(text), font_name, size, bold=True)
     return p
 
 
 def add_labeled_para(doc, label, content, font_name='Times New Roman', size=12):
     p = doc.add_paragraph()
-    if any(c in content for c in ['*', '•', '·']) or '  ' in content:
-        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    else:
-        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-    run_label = p.add_run(f'{label} ')
-    run_label.bold = True
-    run_label.font.name = font_name
-    run_label.font.size = Pt(size)
-    run_content = p.add_run(content)
-    run_content.font.name = font_name
-    run_content.font.size = Pt(size)
+    p.alignment = _body_alignment(content)
+    _style_run(p.add_run(f'{label} '), font_name, size, bold=True)
+    _style_run(p.add_run(content), font_name, size)
     return p
 
 
 def add_code_para(doc, code_text, font_name='Times New Roman', size=10):
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    run = p.add_run(code_text)
-    run.font.name = font_name
-    run.font.size = Pt(size)
+    _style_run(p.add_run(code_text), font_name, size)
+    return p
+
+
+def add_normal_para(doc, text, font_name='Times New Roman', size=12, align=None):
+    p = doc.add_paragraph()
+    p.alignment = _body_alignment(text) if align is None else align
+    _style_run(p.add_run(text), font_name, size)
+    return p
 
 
 COMMAND_CAPTIONS = {
@@ -1497,19 +1424,20 @@ COMMAND_CAPTIONS = {
     'whoami': 'Current User Output',
 }
 
+_WS_RE = re.compile(r'\s+')
+_STEP_PREFIX_RE = re.compile(r'^Step\s*\d+\s*[:.)-]\s*', re.IGNORECASE)
+_SHELL_PROMPT_RE = re.compile(r'^[\w.-]+@[\w.-]+:.*?[#$]\s*')
+_LEADING_DOLLAR_RE = re.compile(r'^\$\s*')
+_SHELL_CHAIN_RE = re.compile(r'\s*(?:&&|\|\||;|\|)\s*')
+_CMD_NAME_RE = re.compile(r'([./\w+-]+)')
+
 
 def make_caption_text(text, fallback='Terminal Output', max_words=8, max_chars=70):
-    cleaned = re.sub(r'\s+', ' ', str(text or '')).strip()
-    cleaned = re.sub(r'^Step\s*\d+\s*[:.)-]\s*', '', cleaned, flags=re.IGNORECASE)
-    cleaned = cleaned.strip(' .:-')
-
-    if not cleaned:
+    cleaned = _WS_RE.sub(' ', str(text or '')).strip()
+    cleaned = _STEP_PREFIX_RE.sub('', cleaned).strip(' .:-')
+    if not cleaned or len(cleaned.split()) > max_words or len(cleaned) > max_chars:
         return fallback
-
-    if len(cleaned.split()) > max_words or len(cleaned) > max_chars:
-        return fallback
-
-    return cleaned or fallback
+    return cleaned
 
 
 def make_step_caption(command, fallback='Terminal Output'):
@@ -1517,23 +1445,21 @@ def make_step_caption(command, fallback='Terminal Output'):
     if not lines:
         return fallback
 
-    first_line = re.sub(r'^[\w.-]+@[\w.-]+:.*?[#$]\s*', '', lines[0]).strip()
-    first_line = re.sub(r'^\$\s*', '', first_line).strip()
-    first_line = re.split(r'\s*(?:&&|\|\||;|\|)\s*', first_line, maxsplit=1)[0].strip()
-
+    first_line = _SHELL_PROMPT_RE.sub('', lines[0]).strip()
+    first_line = _LEADING_DOLLAR_RE.sub('', first_line).strip()
+    first_line = _SHELL_CHAIN_RE.split(first_line, maxsplit=1)[0].strip()
     if not first_line:
         return fallback
 
-    command_match = re.match(r'([./\w+-]+)', first_line)
+    command_match = _CMD_NAME_RE.match(first_line)
     if not command_match:
         return fallback
 
     command_name = command_match.group(1).strip()
-    base_name = command_name.replace('\\', '/').split('/')[-1].lower()
-
     if command_name.startswith('./'):
         return 'Program Execution Output'
 
+    base_name = command_name.replace('\\', '/').split('/')[-1].lower()
     return COMMAND_CAPTIONS.get(base_name, f'Output of {base_name} Command')
 
 
@@ -1541,13 +1467,8 @@ def add_caption_para(doc, text, experiment_no, step_no=None, font_name='Times Ne
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     caption_text = make_caption_text(text)
-    if step_no:
-        label = f'Figure {experiment_no}.{step_no} - {caption_text}'
-    else:
-        label = f'Figure {experiment_no} - {caption_text}'
-    run = p.add_run(label)
-    run.font.name = font_name
-    run.font.size = Pt(size)
+    label = f'Figure {experiment_no}.{step_no} - {caption_text}' if step_no else f'Figure {experiment_no} - {caption_text}'
+    _style_run(p.add_run(label), font_name, size)
 
 
 def get_terminal_lines(output_text, max_lines=28, max_line_chars=120):
@@ -1577,7 +1498,11 @@ TERMINAL_FONT_CANDIDATES = (
     'LiberationMono-Regular.ttf',
 )
 
+# 256-entry RGB palette mapping grayscale alpha 0..255 onto terminal tint (201, 219, 213).
+_TERMINAL_PALETTE = [c for i in range(256) for c in (i * 201 // 255, i * 219 // 255, i * 213 // 255)]
 
+
+@lru_cache(maxsize=8)
 def load_terminal_font(font_size=16):
     for candidate in TERMINAL_FONT_CANDIDATES:
         try:
@@ -1590,51 +1515,39 @@ def load_terminal_font(font_size=16):
         return ImageFont.load_default()
 
 
-def create_terminal_image(output_text, img_width=600):
-    # Image settings
-    width = img_width
+@lru_cache(maxsize=256)
+def _render_terminal_png(output_text, img_width):
     font_size = 16
     padding = 20
     font = load_terminal_font(font_size)
-
-    # Calculate height
     lines = get_terminal_lines(output_text)
-    line_height = font_size + 9 
+    line_height = font_size + 9
     height = (len(lines) * line_height) + (2 * padding)
-    
-    # Create Image
-    img = Image.new('RGB', (width, height), color=(0, 0, 0)) # Pure black background
+
+    img = Image.new('L', (img_width, height), color=0)
     d = ImageDraw.Draw(img)
-    
-    # Draw text
-    y = padding
-    for line in lines:
-        try:
-            text_line = line
-            # Normal font weight, matching Picture1.png color
-            d.text((padding, y), text_line, font=font, fill=(201, 219, 213))
-        except Exception as draw_err:
-            print(f"DEBUG: terminal image line draw failed: {draw_err}")
-        y += line_height
+    try:
+        d.multiline_text((padding, padding), '\n'.join(lines), font=font, fill=255, spacing=9)
+    except Exception:
+        y = padding
+        for line in lines:
+            try:
+                d.text((padding, y), line, font=font, fill=255)
+            except Exception as draw_err:
+                app.logger.debug('terminal image line draw failed: %s', draw_err)
+            y += line_height
 
+    paletted = img.convert('P')
+    img.close()
+    paletted.putpalette(_TERMINAL_PALETTE)
     buf = io.BytesIO()
-    img.save(buf, format='PNG')
-    img.close()  # Free the PIL image immediately (Bug 4 — memory)
-    buf.seek(0)
-    return buf
+    paletted.save(buf, format='PNG', compress_level=1)
+    paletted.close()
+    return buf.getvalue()
 
 
-def add_normal_para(doc, text, font_name='Times New Roman', size=12, align=None):
-    if align is None:
-        if any(c in text for c in ['*', '•', '·']) or '  ' in text:
-            align = WD_ALIGN_PARAGRAPH.LEFT
-        else:
-            align = WD_ALIGN_PARAGRAPH.JUSTIFY
-    p = doc.add_paragraph()
-    p.alignment = align
-    run = p.add_run(text)
-    set_font(p, font_name=font_name, size=size)
-    return p
+def create_terminal_image(output_text, img_width=600):
+    return io.BytesIO(_render_terminal_png(str(output_text or ''), int(img_width)))
 
 
 def embed_output_image(doc, output_text, caption_text, exp_no, step_no,
@@ -1649,16 +1562,14 @@ def embed_output_image(doc, output_text, caption_text, exp_no, step_no,
         img_buf = create_terminal_image(output_text, terminal_img_width)
         pic_para = doc.add_paragraph()
         pic_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = pic_para.add_run()
-        run.add_picture(img_buf, width=Inches(image_width_inches))
+        pic_para.add_run().add_picture(img_buf, width=Inches(image_width_inches))
         add_caption_para(doc, caption_text, exp_no, step_no, font_name, caption_size)
     except Exception as img_err:
-        print(f"DEBUG: terminal image error (exp {exp_no}, step {step_no}): {img_err}")
+        app.logger.debug('terminal image error (exp %s, step %s): %s', exp_no, step_no, img_err)
         add_code_para(doc, output_text, font_name, code_size)
     finally:
         if img_buf is not None:
             img_buf.close()
-            del img_buf
 
 
 def count_output_units(experiments, mode=None):
@@ -1672,19 +1583,7 @@ def count_output_units(experiments, mode=None):
     return total
 
 
-def _clamp_int_setting(settings, key, default, min_val, max_val):
-    raw = (settings or {}).get(key, default)
-    if raw is None or raw == '' or isinstance(raw, bool):
-        return default
-    try:
-        value = int(float(raw))
-    except (TypeError, ValueError, OverflowError) as err:
-        raise ValueError(f'Invalid numeric setting for {key}.') from err
-    return max(min_val, min(max_val, value))
-
-
-def _clamp_float_setting(settings, key, default, min_val, max_val):
-    import math
+def _clamp_setting(settings, key, default, min_val, max_val, cast=int):
     raw = (settings or {}).get(key, default)
     if raw is None or raw == '' or isinstance(raw, bool):
         return default
@@ -1694,7 +1593,7 @@ def _clamp_float_setting(settings, key, default, min_val, max_val):
         raise ValueError(f'Invalid numeric setting for {key}.') from err
     if not math.isfinite(value):
         raise ValueError(f'Invalid numeric setting for {key}.')
-    return max(min_val, min(max_val, value))
+    return max(min_val, min(max_val, cast(value)))
 
 
 def build_document(experiments, settings, mode):
@@ -1704,18 +1603,21 @@ def build_document(experiments, settings, mode):
     if mode == 'cn' or all(exp.get('mode') == 'cn' for exp in experiments):
         return build_cn_document(experiments, settings)
     font_name = str(settings.get('fontName') or 'Times New Roman').strip() or 'Times New Roman'
-    body_size = _clamp_int_setting(settings, 'bodySize', 12, 8, 36)
-    heading_size = _clamp_int_setting(settings, 'headingSize', 14, 10, 48)
-    code_size = _clamp_int_setting(settings, 'codeSize', 10, 6, 24)
-    caption_size = _clamp_int_setting(settings, 'captionSize', 10, 6, 24)
-    image_width_inches = _clamp_float_setting(settings, 'imageWidth', 5.0, 1.0, 7.0)
-    terminal_img_width = _clamp_int_setting(settings, 'terminalImgWidth', 600, 200, 1600)
+    body_size = _clamp_setting(settings, 'bodySize', 12, 8, 36)
+    heading_size = _clamp_setting(settings, 'headingSize', 14, 10, 48)
+    code_size = _clamp_setting(settings, 'codeSize', 10, 6, 24)
+    caption_size = _clamp_setting(settings, 'captionSize', 10, 6, 24)
+    image_width_inches = _clamp_setting(settings, 'imageWidth', 5.0, 1.0, 7.0, cast=float)
+    terminal_img_width = _clamp_setting(settings, 'terminalImgWidth', 600, 200, 1600)
 
     # Bug 4 — cap terminal image width on large batches to limit peak memory.
     if len(experiments) > 15:
         terminal_img_width = min(terminal_img_width, 500)
 
     doc = Document()
+    normal_style = doc.styles['Normal']
+    normal_style.font.name = font_name
+    normal_style.font.size = Pt(body_size)
 
     for i, exp in enumerate(experiments, 1):
         if exp.get('mode') == 'cn':
@@ -1728,76 +1630,50 @@ def build_document(experiments, settings, mode):
         caption = exp.get('caption', 'Terminal Output Preview')
         steps = exp.get('steps', [])
 
-        # Experiment heading
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(f'Experiment No. {i}')
-        run.bold = True
-        run.font.name = font_name
-        run.font.size = Pt(heading_size)
+        add_bold_para(doc, f'Experiment No. {i}', font_name, heading_size, align=WD_ALIGN_PARAGRAPH.CENTER)
         doc.add_paragraph('')
-
         add_labeled_para(doc, 'Aim:', aim, font_name, body_size)
         doc.add_paragraph('')
 
         # Per-experiment OS detection so Auto-mode mixed batches export correctly.
-        exp_is_os = (mode == 'os') or bool(steps)
-
-        if exp_is_os:
+        if (mode == 'os') or bool(steps):
             add_bold_para(doc, 'Theory:', font_name, body_size)
             add_normal_para(doc, concept, font_name, body_size)
             doc.add_paragraph('')
-
-            # Procedure with per-step output images
             add_bold_para(doc, 'Procedure:', font_name, body_size)
 
             if steps:
                 for step in steps:
                     step_num = step.get('num', '')
-                    explanation = step.get('explanation', '')
                     command = step.get('command', '')
                     output = step.get('output', '')
 
-                    # Step explanation
-                    add_normal_para(doc, f"Step {step_num}: {explanation}", font_name, body_size)
-
-                    # For multi-line code (C programs etc.), show source code as text
-                    is_multiline_code = command.count('\n') > 2
-                    if is_multiline_code:
+                    add_normal_para(doc, f"Step {step_num}: {step.get('explanation', '')}", font_name, body_size)
+                    if command.count('\n') > 2:
                         add_code_para(doc, command, font_name, code_size)
-
-                    # Output as terminal image
                     if output.strip():
                         embed_output_image(
                             doc, output, make_step_caption(command), i, step_num,
                             terminal_img_width, image_width_inches, font_name, caption_size, code_size,
                         )
-
-                    doc.add_paragraph('')  # spacing between steps
+                    doc.add_paragraph('')
             else:
-                # Fallback
-                code = exp.get('code', '// No procedure available.')
-                output = exp.get('output', 'No output.')
-                add_code_para(doc, code, font_name, code_size)
+                add_code_para(doc, exp.get('code', '// No procedure available.'), font_name, code_size)
                 doc.add_paragraph('')
                 add_bold_para(doc, 'Output:', font_name, body_size)
                 embed_output_image(
-                    doc, output, caption, i, None,
+                    doc, exp.get('output', 'No output.'), caption, i, None,
                     terminal_img_width, image_width_inches, font_name, caption_size, code_size,
                 )
-
         else:
-            code = exp.get('code', '// No code available.')
-            output = exp.get('output', 'Program executed successfully.')
-
             add_labeled_para(doc, 'Concept Used:', concept, font_name, body_size)
             doc.add_paragraph('')
             add_bold_para(doc, 'Code:', font_name, body_size)
-            add_code_para(doc, code, font_name, code_size)
+            add_code_para(doc, exp.get('code', '// No code available.'), font_name, code_size)
             doc.add_paragraph('')
             add_bold_para(doc, 'Output:', font_name, body_size)
             embed_output_image(
-                doc, output, caption, i, None,
+                doc, exp.get('output', 'Program executed successfully.'), caption, i, None,
                 terminal_img_width, image_width_inches, font_name, caption_size, code_size,
             )
 
@@ -1812,109 +1688,86 @@ def build_document(experiments, settings, mode):
 
 @app.route('/api/download', methods=['POST'])
 def api_download():
-    try:
-        data = read_download_payload()
-        if not data:
-            return jsonify({'error': 'No data received for export.'}), 400
+    data = read_download_payload()
+    if not data:
+        return jsonify({'error': 'No data received for export.'}), 400
 
-        experiments = data.get('experiments', [])
-        if not experiments:
-            return jsonify({'error': 'No experiment artifacts found to bundle.'}), 400
+    experiments = data.get('experiments', [])
+    if not experiments:
+        return jsonify({'error': 'No experiment artifacts found to bundle.'}), 400
 
-        # Bug 4 — reject batches that would build too many images at once.
-        total_units = count_output_units(experiments, data.get('mode'))
-        if total_units > 200:
-            return jsonify({
-                'error': f'Too many output units ({total_units}). Split into smaller batches.'
-            }), 400
+    # Bug 4 — reject batches that would build too many images at once.
+    total_units = count_output_units(experiments, data.get('mode'))
+    if total_units > 200:
+        return jsonify({'error': f'Too many output units ({total_units}). Split into smaller batches.'}), 400
 
-        settings = data.get('settings', {})
-        mode = data.get('mode', 'general')
-        output_filename = safe_export_filename(
-            (settings or {}).get('outputFilename'),
-            'Generated_Practical_File.docx',
-            extension='.docx',
-            default_stem='Generated_Practical_File',
-        )
-
-        file_buf = build_document(experiments, settings, mode)
-
-        return send_file(
-            file_buf,
-            mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            as_attachment=True,
-            download_name=output_filename
-        )
-    except (DownloadRequestError, ValueError) as e:
-        return jsonify({'error': str(e)}), 400
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        print(f"CRITICAL EXPORT ERROR: {traceback.format_exc()}")
-        return jsonify({'error': f'Export Pipeline Fault: {str(e)}'}), 500
+    settings = data.get('settings', {})
+    output_filename = safe_export_filename(
+        (settings or {}).get('outputFilename'),
+        'Generated_Practical_File.docx',
+        extension='.docx',
+        default_stem='Generated_Practical_File',
+    )
+    file_buf = build_document(experiments, settings, data.get('mode', 'general'))
+    return send_file(
+        file_buf,
+        mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        as_attachment=True,
+        download_name=output_filename,
+    )
 
 
 # ==================== API: Classroom Bulk Variations ZIP (Phase 3) ====================
 @app.route('/api/classroom-zip', methods=['POST'])
 def api_classroom_zip():
-    try:
-        data = read_download_payload()
-        if not data:
-            return jsonify({'error': 'No data received for classroom export.'}), 400
+    data = read_download_payload()
+    if not data:
+        return jsonify({'error': 'No data received for classroom export.'}), 400
 
-        students = data.get('students', [])
-        if not students:
-            return jsonify({'error': 'No student variations found to bundle.'}), 400
+    students = data.get('students', [])
+    if not students:
+        return jsonify({'error': 'No student variations found to bundle.'}), 400
 
-        settings = data.get('settings', {})
-        mode = data.get('mode', 'general')
-        zip_name = safe_export_filename(
-            (settings or {}).get('zipFilename'),
-            'Classroom_Variations.zip',
-            extension='.zip',
-            default_stem='Classroom_Variations',
-        )
+    settings = data.get('settings', {})
+    mode = data.get('mode', 'general')
+    zip_name = safe_export_filename(
+        (settings or {}).get('zipFilename'),
+        'Classroom_Variations.zip',
+        extension='.zip',
+        default_stem='Classroom_Variations',
+    )
 
-        # Guard against runaway batches (per-student unit budget shared across the zip).
-        total_units = sum(count_output_units(s.get('experiments', []) or [], mode) for s in students)
-        if total_units > 600:
-            return jsonify({
-                'error': f'Too many total output units ({total_units}). Reduce students or experiments.'
-            }), 400
+    # Guard against runaway batches (per-student unit budget shared across the zip).
+    total_units = sum(count_output_units(s.get('experiments', []) or [], mode) for s in students)
+    if total_units > 600:
+        return jsonify({'error': f'Too many total output units ({total_units}). Reduce students or experiments.'}), 400
 
-        zip_buf = io.BytesIO()
-        used_names = set()
-        with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for idx, student in enumerate(students, 1):
-                experiments = student.get('experiments', []) or []
-                if not experiments:
-                    continue
-                name = student.get('name') or f'Student_{idx:02d}'
-                base_name = re.sub(r'[^A-Za-z0-9_-]+', '_', str(name)).strip('_')[:80] or f'Student_{idx:02d}'
-                safe_name = base_name
-                suffix = 2
-                while safe_name.lower() in used_names:
-                    safe_name = f'{base_name}_{suffix}'
-                    suffix += 1
-                used_names.add(safe_name.lower())
-                doc_buf = build_document(experiments, settings, mode)
-                zf.writestr(f'{safe_name}.docx', doc_buf.getvalue())
-                doc_buf.close()
+    zip_buf = io.BytesIO()
+    used_names = set()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for idx, student in enumerate(students, 1):
+            experiments = student.get('experiments', []) or []
+            if not experiments:
+                continue
+            name = student.get('name') or f'Student_{idx:02d}'
+            base_name = _STUDENT_NAME_BAD_RE.sub('_', str(name)).strip('_')[:80] or f'Student_{idx:02d}'
+            safe_name = base_name
+            suffix = 2
+            while safe_name.lower() in used_names:
+                safe_name = f'{base_name}_{suffix}'
+                suffix += 1
+            used_names.add(safe_name.lower())
+            doc_buf = build_document(experiments, settings, mode)
+            zf.writestr(f'{safe_name}.docx', doc_buf.getvalue())
+            doc_buf.close()
 
-        zip_buf.seek(0)
-        return send_file(
-            zip_buf,
-            mimetype='application/zip',
-            as_attachment=True,
-            download_name=zip_name,
-        )
-    except (DownloadRequestError, ValueError) as e:
-        return jsonify({'error': str(e)}), 400
-    except LLMConfigurationError:
-        raise
-    except Exception as e:
-        print(f"CRITICAL CLASSROOM EXPORT ERROR: {traceback.format_exc()}")
-        return jsonify({'error': f'Classroom Export Fault: {str(e)}'}), 500
+    zip_buf.seek(0)
+    return send_file(
+        zip_buf,
+        mimetype='application/zip',
+        as_attachment=True,
+        download_name=zip_name,
+    )
 
 
 if __name__ == '__main__':

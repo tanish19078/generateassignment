@@ -199,10 +199,39 @@ def test_load_terminal_font_falls_back_to_sized_default(monkeypatch):
         captured["size"] = size
         return "sized-default-font"
 
-    monkeypatch.setattr(app.ImageFont, "truetype", missing_truetype)
-    monkeypatch.setattr(app.ImageFont, "load_default", fake_default)
-    assert app.load_terminal_font(16) == "sized-default-font"
-    assert captured["size"] == 16
+    app.load_terminal_font.cache_clear()
+    try:
+        monkeypatch.setattr(app.ImageFont, "truetype", missing_truetype)
+        monkeypatch.setattr(app.ImageFont, "load_default", fake_default)
+        assert app.load_terminal_font(16) == "sized-default-font"
+        assert captured["size"] == 16
+    finally:
+        app.load_terminal_font.cache_clear()
+
+
+def test_create_terminal_image_caches_valid_png_and_returns_fresh_buffer():
+    from PIL import Image
+
+    app._render_terminal_png.cache_clear()
+    sample = "student@kali:~$ echo hello\nhello"
+
+    first = app.create_terminal_image(sample, img_width=600)
+    first_bytes = first.getvalue()
+    assert first_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(first) as img:
+        assert img.format == "PNG"
+        assert img.mode == "P"
+        assert img.width == 600
+    first.close()
+
+    second = app.create_terminal_image(sample, img_width=600)
+    assert second is not first
+    assert not second.closed
+    assert second.tell() == 0
+    assert second.getvalue() == first_bytes
+    second.close()
+
+    assert app._render_terminal_png.cache_info().hits >= 1
 
 
 # --- Auto-detect mode (Phase 3) ---------------------------------------------
