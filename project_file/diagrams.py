@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import re
 from collections import Counter
 from functools import lru_cache
@@ -19,6 +20,20 @@ MAX_RELATIONSHIPS_PER_FIGURE = 4
 INK = '#183047'
 EDGE = '#475e74'
 
+_DIAGRAM_LANGUAGES = frozenset(('mermaid', 'plantuml', 'puml', 'dot', 'graphviz', 'dbml'))
+_DIAGRAM_MARKER_RE = re.compile(
+    r'^\s*(?:erDiagram\b|(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b|'
+    r'@start(?:uml|erd)\b|(?:di)?graph\s+[^\n]*\{|Table\s+\S+\s*\{)', re.I | re.M)
+_FENCE_RE = re.compile(r'```([\w-]*)[^\S\n]*\n(.*?)(?:```|\Z)', re.S)
+_PLANTUML_RE = re.compile(r'@start(?:uml|erd)\b.*?(?:@end(?:uml|erd)\b|\Z)', re.S | re.I)
+_CROWS_FOOT_RE = re.compile(r'[|o}{][-.]+[|o}{]')
+_BLOCK_OPEN_RE = re.compile(r'^\s*(?:"[^"]+"|[\w.-]+)\s*\{')
+_EDGE_LINE_RE = re.compile(r'[|o}{][-.]+[|o}{]|-->|---|\[[^\]]*\].*--')
+_PK_RE = re.compile(r'\bPK\b|\bPRIMARY\s+KEY\b')
+_FK_RE = re.compile(r'\bFK\b|\bFOREIGN\s+KEY\b')
+_CARD_TOKEN = r'(?:\d+(?:\.\.(?:\d+|\*))?|[MN*]|one|many)'
+_CARDINALITY_RE = re.compile(rf'^\s*({_CARD_TOKEN})\s*(?::|[- ]to[- ])\s*({_CARD_TOKEN})(?=\s|\(|$)', re.I)
+
 
 def strip_diagram_source(text):
     """Remove recognized diagram blocks, preserving prose around them.
@@ -26,25 +41,22 @@ def strip_diagram_source(text):
     This deliberately does not interpret diagram code. The validated entities
     and relationships, rather than arbitrary generated syntax, define the figure.
     """
-    marker = re.compile(r'^\s*(?:erDiagram\b|(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b|'
-                        r'@start(?:uml|erd)\b|(?:di)?graph\s+[^\n]*\{|Table\s+\S+\s*\{)', re.I | re.M)
-
     def fence(match):
         language, body = match.group(1).lower(), match.group(2)
-        if language in ('mermaid', 'plantuml', 'puml', 'dot', 'graphviz', 'dbml') or marker.search(body):
+        if language in _DIAGRAM_LANGUAGES or _DIAGRAM_MARKER_RE.search(body):
             return ''
         return match.group(0)
 
-    cleaned = re.sub(r'```([\w-]*)[^\S\n]*\n(.*?)(?:```|\Z)', fence, str(text or ''), flags=re.S)
-    cleaned = re.sub(r'@start(?:uml|erd)\b.*?(?:@end(?:uml|erd)\b|\Z)', '', cleaned, flags=re.S | re.I)
+    cleaned = _FENCE_RE.sub(fence, str(text or ''))
+    cleaned = _PLANTUML_RE.sub('', cleaned)
     lines = []
     in_diagram = False
     depth = 0
     for line in cleaned.splitlines():
-        if re.search(r'[|o}{][-.]+[|o}{]', line):
+        if _CROWS_FOOT_RE.search(line):
             in_diagram = True
             continue
-        if marker.match(line):
+        if _DIAGRAM_MARKER_RE.match(line):
             in_diagram = True
             depth = line.count('{') - line.count('}') if 'erDiagram' not in line else 0
             continue
@@ -54,10 +66,10 @@ def strip_diagram_source(text):
                 continue
             if not line.strip() or line.lstrip().startswith(('%%', '//', 'direction ', 'Ref:')):
                 continue
-            if re.match(r'^\s*(?:"[^"]+"|[\w.-]+)\s*\{', line):
+            if _BLOCK_OPEN_RE.match(line):
                 depth = line.count('{') - line.count('}')
                 continue
-            if re.search(r'[|o}{][-.]+[|o}{]|-->|---|\[[^\]]*\].*--', line):
+            if _EDGE_LINE_RE.search(line):
                 continue
             in_diagram = False
         lines.append(line)
@@ -140,9 +152,9 @@ def _fit(draw, value, font, width):
 def _key_label(attribute):
     text = f"{attribute.get('key', '')} {attribute.get('constraints', '')}".upper()
     keys = []
-    if re.search(r'\bPK\b|\bPRIMARY\s+KEY\b', text):
+    if _PK_RE.search(text):
         keys.append('PK')
-    if re.search(r'\bFK\b|\bFOREIGN\s+KEY\b', text):
+    if _FK_RE.search(text):
         keys.append('FK')
     if not keys and attribute.get('key'):
         return attribute['key']
@@ -164,21 +176,22 @@ def _card(draw, entity, x, y):
                   font=header_font, fill='white')
     else:
         draw.text((x + 16, y + 21), name, font=header_font, fill='white')
-    attributes = sorted(enumerate(entity['attributes']), key=lambda item: (not bool(_key_label(item[1])), item[0]))
-    for index, (_, attribute) in enumerate(attributes[:3]):
-        key = _key_label(attribute)
+    keyed = [(index, _key_label(attribute), attribute)
+             for index, attribute in enumerate(entity['attributes'])]
+    keyed.sort(key=lambda item: (not bool(item[1]), item[0]))
+    body_font = _font(25)
+    for index, (_, key, attribute) in enumerate(keyed[:3]):
         label = f"{key + '  ' if key else ''}{attribute['name']} : {attribute['data_type']}"
-        draw.text((x + 16, y + 84 + index * 34), _fit(draw, label, _font(25), CARD_WIDTH - 32),
-                  font=_font(25), fill=INK)
-    remaining = len(attributes) - 3
+        draw.text((x + 16, y + 84 + index * 34), _fit(draw, label, body_font, CARD_WIDTH - 32),
+                  font=body_font, fill=INK)
+    remaining = len(keyed) - 3
     note = f'+ {remaining} attributes; see entity table' if remaining > 0 else 'Full details in the entity table'
     draw.text((x + 16, y + 202), note, font=_font(21), fill=EDGE)
 
 
 def _cardinalities(value):
     # No optionality or min/max is invented. Unknown notation stays in the key.
-    token = r'(?:\d+(?:\.\.(?:\d+|\*))?|[MN*]|one|many)'
-    match = re.match(rf'^\s*({token})\s*(?::|[- ]to[- ])\s*({token})(?=\s|\(|$)', value, re.I)
+    match = _CARDINALITY_RE.match(value)
     if not match:
         return '', ''
     return tuple({'one': '1', 'many': 'N'}.get(part.lower(), part.upper()) for part in match.groups())
@@ -212,8 +225,9 @@ def _relationship_label(draw, x, y, relationship):
     draw.text((x, y), label, font=_font(25, True), fill=INK, anchor='mm')
 
 
-def render_erd_figure(dbms, plan, number, count):
-    entities = {entity['name']: entity for entity in dbms['entities']}
+@lru_cache(maxsize=128)
+def _render_erd_figure_cached(cache_key):
+    entities, plan, number, count = json.loads(cache_key)
     rows = len(plan['relationships']) if plan['kind'] != 'entities' else (len(plan['entities']) + 1) // 2
     height = 170 + max(rows, 1) * ROW_HEIGHT
     with Image.new('RGB', (WIDTH, height), 'white') as image:
@@ -255,17 +269,27 @@ def render_erd_figure(dbms, plan, number, count):
         draw.text((45, height - 39), 'R labels match the relationship table. Repeated names represent the same entity.',
                   font=_font(23), fill=EDGE)
         with io.BytesIO() as output:
-            # A bounded palette keeps previews small enough for serverless responses.
-            with image.convert('P', palette=Image.Palette.ADAPTIVE, colors=64) as compressed:
-                compressed.save(output, format='PNG', optimize=True)
+            # A bounded fast-octree palette keeps previews compact and fast for serverless responses.
+            with image.quantize(colors=64, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE) as compressed:
+                compressed.save(output, format='PNG', compress_level=3)
             return output.getvalue(), WIDTH, height
+
+
+def render_erd_figure(dbms, plan, number, count, _entities=None):
+    entities = _entities if _entities is not None else {entity['name']: entity for entity in dbms['entities']}
+    needed = set(plan['entities']) | {rel[k] for rel in plan['relationships'] for k in ('from_entity', 'to_entity')}
+    if plan.get('hub'):
+        needed.add(plan['hub'])
+    plan_entities = {name: entities[name] for name in needed if name in entities}
+    return _render_erd_figure_cached(json.dumps((plan_entities, plan, number, count), sort_keys=True, separators=(',', ':')))
 
 
 def build_erd_figures(dbms):
     plans = plan_erd_figures(dbms)
+    entities = {entity['name']: entity for entity in dbms['entities']}
     figures = []
     for index, plan in enumerate(plans, 1):
-        content, width, height = render_erd_figure(dbms, plan, index, len(plans))
+        content, width, height = render_erd_figure(dbms, plan, index, len(plans), _entities=entities)
         relation_ids = [item['id'] for item in plan['relationships']]
         detail = ', '.join(relation_ids) if relation_ids else 'entities without declared relationships'
         figures.append({

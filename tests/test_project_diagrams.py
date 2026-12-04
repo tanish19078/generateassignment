@@ -10,7 +10,12 @@ from docx import Document
 from PIL import Image
 
 import app as app_module
-from project_file.diagrams import build_erd_figures, plan_erd_figures, strip_diagram_source
+from project_file.diagrams import (
+    _render_erd_figure_cached,
+    build_erd_figures,
+    plan_erd_figures,
+    strip_diagram_source,
+)
 from project_file.reports import parse_generated_sections, validate_project_context
 from test_project_file import dbms_context, generate_supplied, image_payload
 
@@ -190,3 +195,24 @@ def test_maximum_schema_diagrams_fit_a_serverless_response():
     figures = build_erd_figures(dbms)
     assert len(figures) == 50
     assert len(json.dumps(figures).encode()) < 3_000_000
+
+
+def test_erd_figure_cache_hit_is_deterministic_and_invalidates_on_change():
+    dbms = graph(['Member', 'Book'], [('Member', 'Book', '1:N')])
+    _render_erd_figure_cached.cache_clear()
+
+    first = build_erd_figures(dbms)
+    info_after_first = _render_erd_figure_cached.cache_info()
+    assert info_after_first.misses == len(first)
+    assert info_after_first.hits == 0
+
+    second = build_erd_figures(dbms)
+    info_after_second = _render_erd_figure_cached.cache_info()
+    assert second == first
+    assert info_after_second.hits == len(first)
+    assert info_after_second.misses == len(first)
+
+    dbms['entities'][0]['attributes'][0]['data_type'] = 'BIGINT'
+    third = build_erd_figures(dbms)
+    assert third != first
+    assert _render_erd_figure_cached.cache_info().misses > info_after_second.misses
