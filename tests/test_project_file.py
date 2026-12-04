@@ -619,3 +619,40 @@ def test_section_requires_valid_field_and_rejects_incomplete_output(client, monk
     monkeypatch.setattr(app_module, 'run_completion', lambda *a, **k: 'Too short.')
     response = client.post('/api/project/section', json={'submode': 'dbms', 'context': context, 'section': 'introduction', 'api_key': 'test-key'})
     assert response.status_code == 502
+
+
+def test_single_open_image_validation_rejects_corrupt_mismatched_and_oversized(client, monkeypatch):
+    from project_file import documents as project_documents
+
+    report = generate_supplied(client, dbms_context()).get_json()['report']
+
+    # Valid JPEG upload succeeds
+    jpg_buf = io.BytesIO()
+    Image.new('RGB', (120, 80), 'teal').save(jpg_buf, format='JPEG')
+    jpg_item = {
+        'filename': 'erd.png', 'media_type': 'image/jpeg',
+        'data_base64': base64.b64encode(jpg_buf.getvalue()).decode('ascii'),
+        'caption': 'JPEG ERD', 'section': 'erd', 'use_case_id': '',
+    }
+    ok = client.post('/api/project/download', json={'submode': 'dbms', 'report': report, 'images': [jpg_item]})
+    assert ok.status_code == 200
+
+    # Declared PNG but JPEG bytes -> rejected
+    mismatch = {**jpg_item, 'media_type': 'image/png'}
+    res = client.post('/api/project/download', json={'submode': 'dbms', 'report': report, 'images': [mismatch]})
+    assert res.status_code == 400
+    assert 'does not match' in res.get_json()['error']
+
+    # Truncated/corrupt PNG bytes -> rejected
+    valid_png = image_payload('erd.png', section='erd')
+    raw_png = base64.b64decode(valid_png['data_base64'])
+    corrupt = {**valid_png, 'data_base64': base64.b64encode(raw_png[:28]).decode('ascii')}
+    res = client.post('/api/project/download', json={'submode': 'dbms', 'report': report, 'images': [corrupt]})
+    assert res.status_code == 400
+    assert 'could not be verified' in res.get_json()['error']
+
+    # Oversized pixel count -> rejected
+    monkeypatch.setattr(project_documents, 'MAX_IMAGE_PIXELS', 100)
+    res = client.post('/api/project/download', json={'submode': 'dbms', 'report': report, 'images': [valid_png]})
+    assert res.status_code == 400
+    assert 'too many pixels' in res.get_json()['error']

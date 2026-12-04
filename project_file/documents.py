@@ -12,7 +12,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from .reports import ProjectContextError
+from .reports import ProjectContextError, _image_key
 from .diagrams import ERD_SECTIONS, build_erd_figures
 
 
@@ -105,25 +105,24 @@ def _table(doc, headers, rows, caption, caption_size, counters):
     table = doc.add_table(rows=1, cols=len(headers))
     table.style = 'Table Grid'
     table.autofit = True
-    for cell, label in zip(table.rows[0].cells, headers):
-        cell.text = str(label)
-    for row in rows:
-        cells = table.add_row().cells
-        for cell, value in zip(cells, row):
-            cell.text = str(value or '')
-    for row_index, row in enumerate(table.rows):
-        cant_split = OxmlElement('w:cantSplit')
-        row._tr.get_or_add_trPr().append(cant_split)
-        if row_index == 0:
-            row._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
-        for cell in row.cells:
+
+    def fill_row(row, values, is_header):
+        tr_pr = row._tr.get_or_add_trPr()
+        tr_pr.append(OxmlElement('w:cantSplit'))
+        if is_header:
+            tr_pr.append(OxmlElement('w:tblHeader'))
+        for cell, value in zip(row.cells, values):
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            for paragraph in cell.paragraphs:
-                paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                paragraph.paragraph_format.line_spacing = 1
-                paragraph.paragraph_format.space_after = Pt(2)
-                for run in paragraph.runs:
-                    _set_run_font(run, 12, row_index == 0)
+            paragraph = cell.paragraphs[0]
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            paragraph.paragraph_format.line_spacing = 1
+            paragraph.paragraph_format.space_after = Pt(2)
+            text = str(value) if is_header else str(value or '')
+            _set_run_font(paragraph.add_run(text), 12, is_header)
+
+    fill_row(table.rows[0], headers, True)
+    for row_values in rows:
+        fill_row(table.add_row(), row_values, False)
     doc.add_paragraph('')
     return table
 
@@ -163,28 +162,26 @@ def _decode_images(raw_images):
             raise ProjectContextError('Combined screenshots exceed the 2.5 MB export limit.')
 
         try:
-            with Image.open(io.BytesIO(raw)) as probe:
-                if probe.format != ALLOWED_IMAGE_TYPES[media_type]:
+            with io.BytesIO(raw) as raw_buf, Image.open(raw_buf) as image:
+                if image.format != ALLOWED_IMAGE_TYPES[media_type]:
                     raise ProjectContextError(f'{filename} does not match its declared image type.')
-                if probe.width * probe.height > MAX_IMAGE_PIXELS:
+                if image.width * image.height > MAX_IMAGE_PIXELS:
                     raise ProjectContextError(f'{filename} has too many pixels.')
-                probe.verify()
-            with Image.open(io.BytesIO(raw)) as image:
                 image.load()
                 image.thumbnail((1600, 1200))
                 normalized_width, normalized_height = image.size
-                output = io.BytesIO()
-                if media_type == 'image/jpeg':
-                    image.convert('RGB').save(output, format='JPEG', quality=88, optimize=True)
-                else:
-                    image.convert('RGBA' if image.mode == 'RGBA' else 'RGB').save(
-                        output, format='PNG', optimize=True,
-                    )
-                normalized = output.getvalue()
+                target_mode = 'RGB' if media_type == 'image/jpeg' else ('RGBA' if image.mode == 'RGBA' else 'RGB')
+                prepared = image if image.mode == target_mode else image.convert(target_mode)
+                with io.BytesIO() as output:
+                    if media_type == 'image/jpeg':
+                        prepared.save(output, format='JPEG', quality=88)
+                    else:
+                        prepared.save(output, format='PNG', compress_level=1)
+                    normalized = output.getvalue()
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as err:
             raise ProjectContextError(f'{filename} could not be verified as an image.') from err
 
-        key = filename.replace('\\', '/').split('/')[-1].lower()
+        key = _image_key(filename)
         if key in decoded:
             raise ProjectContextError(f'Duplicate screenshot filename: {filename}.')
         decoded[key] = {
@@ -197,10 +194,6 @@ def _decode_images(raw_images):
             'height': normalized_height,
         }
     return decoded
-
-
-def _image_key(filename):
-    return str(filename or '').replace('\\', '/').split('/')[-1].lower()
 
 
 def _canonicalize_images(report, images):
@@ -271,6 +264,21 @@ def _find_image(images, filename):
     return images.get(key) if key else None
 
 
+def _add_screenshot_or_note(doc, images, used, filename, fallback_caption, caption_size, counters):
+    image = _find_image(images, filename)
+    if image:
+        _add_image(doc, image, image['caption'] or fallback_caption or image['filename'], caption_size, counters)
+        used.add(_image_key(image['filename']))
+    elif filename:
+        paragraph = _body(
+            doc, f'Screenshot not supplied for export: {filename}',
+            align=WD_ALIGN_PARAGRAPH.CENTER, spacing=1,
+        )
+        if paragraph:
+            for run in paragraph.runs:
+                run.italic = True
+
+
 def _add_unmatched_images(doc, images, used, sections, caption_size, counters):
     for key, image in images.items():
         if key in used or image['section'] not in sections:
@@ -285,20 +293,16 @@ def _configure_document(doc):
     section.page_height = Cm(29.7)
     section.top_margin = section.bottom_margin = section.left_margin = section.right_margin = Cm(2.54)
 
-    normal = doc.styles['Normal']
-    normal.font.name = 'Times New Roman'
-    normal._element.rPr.rFonts.set(qn('w:eastAsia'), 'Times New Roman')
-    normal.font.size = Pt(12)
-    normal.font.color.rgb = RGBColor(0, 0, 0)
-    normal.paragraph_format.line_spacing = 1.5
-    normal.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-    for style_name, size in (('Heading 1', 16), ('Heading 2', 14)):
+    for style_name, size, bold in (('Normal', 12, False), ('Heading 1', 16, True), ('Heading 2', 14, True)):
         style = doc.styles[style_name]
         style.font.name = 'Times New Roman'
         style._element.rPr.rFonts.set(qn('w:eastAsia'), 'Times New Roman')
         style.font.size = Pt(size)
-        style.font.bold = True
+        if bold:
+            style.font.bold = True
         style.font.color.rgb = RGBColor(0, 0, 0)
+    doc.styles['Normal'].paragraph_format.line_spacing = 1.5
+    doc.styles['Normal'].paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
 
     footer = section.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -389,70 +393,53 @@ def _add_frontend(doc, report, images, counters):
     _heading(doc, '2. Problem Definition and Requirements', 1)
     _heading(doc, '2.1 Problem Statement', 2)
     _body(doc, sections['problem_definition'])
-    requirement_number = 2
-    _heading(doc, f'2.{requirement_number} Software Requirements', 2)
-    _bullet_list(doc, project['software_requirements'])
-    if project['hardware_requirements']:
-        requirement_number += 1
-        _heading(doc, f'2.{requirement_number} Hardware Requirements', 2)
-        _bullet_list(doc, project['hardware_requirements'])
-    if project['datasets']:
-        requirement_number += 1
-        _heading(doc, f'2.{requirement_number} Data Sets', 2)
-        _bullet_list(doc, project['datasets'])
+    requirement_number = 1
+    for title, items in (
+        ('Software Requirements', project['software_requirements']),
+        ('Hardware Requirements', project['hardware_requirements']),
+        ('Data Sets', project['datasets']),
+    ):
+        if items or title == 'Software Requirements':
+            requirement_number += 1
+            _heading(doc, f'2.{requirement_number} {title}', 2)
+            _bullet_list(doc, items)
 
     doc.add_page_break()
     _heading(doc, '3. Proposed Design / Methodology', 1)
     _heading(doc, '3.1 Design and Methodology', 2)
     _body(doc, sections['design_methodology'])
     design_number = 1
-    if project['methodology']:
+
+    def design_heading(title):
+        nonlocal design_number
         design_number += 1
-        _heading(doc, f'3.{design_number} Implementation Methodology', 2)
-        _body(doc, project['methodology'])
-    if project['architecture']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} System Architecture', 2)
-        _body(doc, project['architecture'])
-    if frontend['stack']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} Technology Stack', 2)
-        _table(
-            doc, ['Technology', 'Version', 'Purpose'],
-            [[item['name'], item['version'], item['purpose']] for item in frontend['stack']],
-            'Frontend Technology Stack', caption_size, counters,
-        )
-    if project['file_structure']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} File Structure', 2)
-        _table(
-            doc, ['Path', 'Purpose'],
-            [[item['path'], item['purpose']] for item in project['file_structure']],
-            'Project File Structure', caption_size, counters,
-        )
-    if frontend['pages']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} Pages and Routes', 2)
-        _table(
-            doc, ['Page', 'Route', 'Purpose'],
-            [[item['name'], item['route'], item['purpose']] for item in frontend['pages']],
-            'Application Pages and Routes', caption_size, counters,
-        )
-    if frontend['components']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} Components / Modules', 2)
-        _table(
-            doc, ['Component', 'Source', 'Purpose'],
-            [[item['name'], item['source_path'], item['purpose']] for item in frontend['components']],
-            'Major Frontend Components', caption_size, counters,
-        )
+        _heading(doc, f'3.{design_number} {title}', 2)
+
+    for title, value in (
+        ('Implementation Methodology', project['methodology']),
+        ('System Architecture', project['architecture']),
+    ):
+        if value:
+            design_heading(title)
+            _body(doc, value)
+    for title, items, headers, rows_fn, caption in (
+        ('Technology Stack', frontend['stack'], ['Technology', 'Version', 'Purpose'],
+         lambda rows: [[i['name'], i['version'], i['purpose']] for i in rows], 'Frontend Technology Stack'),
+        ('File Structure', project['file_structure'], ['Path', 'Purpose'],
+         lambda rows: [[i['path'], i['purpose']] for i in rows], 'Project File Structure'),
+        ('Pages and Routes', frontend['pages'], ['Page', 'Route', 'Purpose'],
+         lambda rows: [[i['name'], i['route'], i['purpose']] for i in rows], 'Application Pages and Routes'),
+        ('Components / Modules', frontend['components'], ['Component', 'Source', 'Purpose'],
+         lambda rows: [[i['name'], i['source_path'], i['purpose']] for i in rows], 'Major Frontend Components'),
+    ):
+        if items:
+            design_heading(title)
+            _table(doc, headers, rows_fn(items), caption, caption_size, counters)
     if frontend['state_management']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} State Management', 2)
+        design_heading('State Management')
         _body(doc, frontend['state_management'])
     if frontend['api_integrations']:
-        design_number += 1
-        _heading(doc, f'3.{design_number} API Integrations', 2)
+        design_heading('API Integrations')
         _table(
             doc, ['Integration', 'Endpoint', 'Purpose'],
             [[item['name'], item['endpoint'], item['purpose']] for item in frontend['api_integrations']],
@@ -465,8 +452,7 @@ def _add_frontend(doc, report, images, counters):
         ('Deployment', 'deployment'),
     ):
         if frontend[field]:
-            design_number += 1
-            _heading(doc, f'3.{design_number} {title}', 2)
+            design_heading(title)
             _body(doc, frontend[field])
     _add_unmatched_images(doc, images, used, {'design', 'architecture', 'methodology'}, caption_size, counters)
 
@@ -480,19 +466,9 @@ def _add_frontend(doc, report, images, counters):
         _body(doc, result['description'])
         if result['evidence']:
             _bullet_list(doc, result['evidence'])
-        image = _find_image(images, result['screenshot_filename'])
-        if image:
-            key = image['filename'].replace('\\', '/').split('/')[-1].lower()
-            _add_image(doc, image, image['caption'] or result['title'] or image['filename'], caption_size, counters)
-            used.add(key)
-        elif result['screenshot_filename']:
-            paragraph = _body(
-                doc, f"Screenshot not supplied for export: {result['screenshot_filename']}",
-                align=WD_ALIGN_PARAGRAPH.CENTER, spacing=1,
-            )
-            if paragraph:
-                for run in paragraph.runs:
-                    run.italic = True
+        _add_screenshot_or_note(
+            doc, images, used, result['screenshot_filename'], result['title'], caption_size, counters,
+        )
     _add_unmatched_images(doc, images, used, {'results', 'result', ''}, caption_size, counters)
 
     if project['references']:
@@ -604,19 +580,9 @@ def _add_dbms(doc, report, images, counters):
         _code(doc, use_case['sql'])
         _heading(doc, 'Output / Result', 2)
         _body(doc, use_case['output_description'])
-        image = _find_image(images, use_case['screenshot_filename'])
-        if image:
-            key = image['filename'].replace('\\', '/').split('/')[-1].lower()
-            _add_image(doc, image, image['caption'] or use_case['title'], caption_size, counters)
-            used.add(key)
-        elif use_case['screenshot_filename']:
-            paragraph = _body(
-                doc, f"Screenshot not supplied for export: {use_case['screenshot_filename']}",
-                align=WD_ALIGN_PARAGRAPH.CENTER, spacing=1,
-            )
-            if paragraph:
-                for run in paragraph.runs:
-                    run.italic = True
+        _add_screenshot_or_note(
+            doc, images, used, use_case['screenshot_filename'], use_case['title'], caption_size, counters,
+        )
     _add_unmatched_images(doc, images, used, {'use_case', 'use case', 'results', ''}, caption_size, counters)
 
 
