@@ -56,7 +56,7 @@ REPORT_FORMATS = {
             '1. Introduction',
             '2. E-R Diagram',
             '3. Database Schema',
-            '4. Use Cases with SQL and corresponding output/screenshots',
+            '4. Use Cases (Problem Statements): a. SQL Queries, b. Screenshot / Output',
         ],
         'caption_size': 10,
     },
@@ -72,10 +72,10 @@ SECTION_WORD_GUIDANCE = {
         'results_summary': 250,
     },
     'dbms': {
-        'introduction': 500,
-        'erd_description': 300,
-        'schema_description': 300,
-        'use_cases_introduction': 150,
+        'introduction': 300,
+        'erd_description': 200,
+        'schema_description': 200,
+        'use_cases_introduction': 100,
     },
 }
 
@@ -108,10 +108,10 @@ _SECTION_TARGETS = {
     'problem_definition': '400-700 words',
     'design_methodology': '800-1300 words',
     'results_summary': '250-500 words',
-    'introduction': '500-900 words',
-    'erd_description': '300-600 words',
-    'schema_description': '300-600 words',
-    'use_cases_introduction': '150-300 words',
+    'introduction': '300-500 words',
+    'erd_description': '200-350 words',
+    'schema_description': '200-350 words',
+    'use_cases_introduction': '100-200 words',
 }
 
 
@@ -317,10 +317,14 @@ def _normalize_common(data, submode, errors):
     normalized_student = {
         key: _clean_text(student.get(key), f'student.{key}', errors, 200)
         for key in (
-            'name', 'roll_number', 'class_section', 'institution', 'department', 'course',
-            'academic_session',
+            'name', 'roll_number', 'class_section', 'submitted_to', 'institution', 'department',
+            'course', 'academic_session',
         )
     }
+    normalized_student['team_members'] = _record_list(
+        student.get('team_members'), 'student.team_members',
+        ('name', 'roll_number', 'class_section'), errors, 10, 200,
+    )
     normalized_sections = {
         field: _clean_text(sections.get(field), f'report_sections.{field}', errors, MAX_SECTION_CHARS)
         for field in REPORT_SECTION_FIELDS[submode]
@@ -686,6 +690,8 @@ def _common_template(submode):
             'name': '',
             'roll_number': '',
             'class_section': '',
+            'submitted_to': '',
+            'team_members': [{'name': '', 'roll_number': '', 'class_section': ''}],
             'institution': '',
             'department': '',
             'course': '',
@@ -785,9 +791,15 @@ DBMS-SPECIFIC WORK:
 - Never claim SQL was executed unless this session actually executed it successfully. Mark unexecuted outputs as expected.
 - PractiGen draws the E-R diagram automatically from entities and relationships. Use each entity's exact name in from_entity and to_entity. Do not return Mermaid, PlantUML or other diagram code.
 - An existing E-R image may optionally be declared with figures[].section set to "erd" to override the automatic diagram when uploaded. Use "use_case" for additional SQL output figures.
+- Keep descriptions concise; if the project is a team submission, record verified team members under student.team_members (and faculty/guide under student.submitted_to when present) without inventing details.
 - Leave report_sections empty. PractiGen writes the report one section at a time after import.
 """
 
+    caption_rule = (
+        'Caption for Table/Figure: Times New Roman 10 pt, normal, centered. Number and label every table and figure in order.'
+        if submode == 'dbms'
+        else 'Caption for Table/Figure: Times New Roman 12 pt, normal, centered. Number and label every table and figure in order.'
+    )
     schema = json.dumps(template, indent=2, ensure_ascii=True)
     return f"""You are preparing a PractiGen {submode.upper()} Project Context Pack from the repository already open in this AI session.
 
@@ -804,7 +816,7 @@ OPERATING RULES:
 {mode_rules}
 REPORT CONVENTIONS:
 - Times New Roman; heading 16 pt bold left; subheading 14 pt bold left; body 12 pt justified with 1.5 spacing.
-- Number and caption every table and figure in sequence.
+- {caption_rule}
 - The institutional title-page format is pending, so collect available student/institution metadata without inventing it.
 - Reference style is intentionally unspecified for now; preserve verified reference details as plain strings.
 
@@ -836,15 +848,15 @@ SECTION_PARTS = {
         ('Explain documented validation, accessibility, deployment and limitations where supported.', '200-325')],
     'results_summary': [('Summarize the supplied results and distinguish observations from expectations.', '250-400')],
     'introduction': [
-        ('Introduce the domain, problem and database project objectives.', '250-400'),
-        ('Explain the database scope, approach and supported benefits.', '250-400')],
+        ('Introduce the domain, problem and database project objectives.', '150-250'),
+        ('Explain the database scope, approach and supported benefits.', '150-250')],
     'erd_description': [
-        ('Explain the documented entities, attributes and keys.', '150-300'),
-        ('Explain relationships, cardinalities and supported design rationale.', '150-300')],
+        ('Explain the documented entities, attributes and keys.', '100-175'),
+        ('Explain relationships, cardinalities and supported design rationale.', '100-175')],
     'schema_description': [
-        ('Explain the table structure, keys and constraints.', '150-300'),
-        ('Explain how the schema implements relationships and supported normalization.', '150-300')],
-    'use_cases_introduction': [('Introduce the documented use cases and their execution status.', '150-300')],
+        ('Explain the table structure, keys and constraints.', '100-175'),
+        ('Explain how the schema implements relationships and supported normalization.', '100-175')],
+    'use_cases_introduction': [('Introduce the documented use cases and their execution status.', '100-200')],
 }
 
 
