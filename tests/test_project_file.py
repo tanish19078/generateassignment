@@ -656,3 +656,103 @@ def test_single_open_image_validation_rejects_corrupt_mismatched_and_oversized(c
     res = client.post('/api/project/download', json={'submode': 'dbms', 'report': report, 'images': [valid_png]})
     assert res.status_code == 400
     assert 'too many pixels' in res.get_json()['error']
+
+
+def test_dbms_download_matches_documentation_guidelines(client):
+    prompt_res = client.get('/api/project/prompt/dbms')
+    assert prompt_res.status_code == 200
+    prompt_data = prompt_res.get_json()
+    assert 'team_members' in prompt_data['prompt']
+    assert '10 pt' in prompt_data['prompt']
+    assert 'a. SQL Queries' in prompt_data['report_format']['sections'][-1]
+
+    context = dbms_context()
+    context['figures'] = []
+    context['student']['submitted_to'] = 'Dr. Meera Sharma'
+    context['student']['team_members'] = [
+        {'name': 'Aarav Verma', 'roll_number': '2510990001', 'class_section': 'CSE 3A'},
+        {'name': 'Priya Nair', 'roll_number': '2510990002', 'class_section': 'CSE 3A'},
+    ]
+    context['dbms']['use_cases'][0]['screenshot_filename'] = 'uc1-output.png'
+
+    report = generate_supplied(client, context).get_json()['report']
+    response = client.post('/api/project/download', json={
+        'submode': 'dbms',
+        'report': report,
+        'images': [image_payload('uc1-output.png', caption='Available books query output', section='use_case')],
+    })
+    assert response.status_code == 200, response.get_json()
+
+    document = Document(io.BytesIO(response.data))
+    texts = [p.text for p in document.paragraphs]
+
+    # Title page team metadata + exact section order
+    assert 'DBMS PROJECT REPORT' in texts
+    assert 'Aarav Verma (2510990001) — CSE 3A' in texts
+    assert 'Priya Nair (2510990002) — CSE 3A' in texts
+    assert 'Submitted to: Dr. Meera Sharma' in texts
+
+    ordered = [
+        'Table of Contents',
+        '1. Introduction',
+        '2. E-R Diagram',
+        '3. Database Schema',
+        '4. Use Cases (Problem Statements)',
+        '4.1 List available books',
+        'a. SQL Query',
+        'b. Screenshot / Output',
+    ]
+    positions = [texts.index(label) for label in ordered]
+    assert positions == sorted(positions)
+
+    # Major headings: Times New Roman, 16 pt, Bold, Left, 1.5 line spacing
+    for heading_text in ('1. Introduction', '2. E-R Diagram', '3. Database Schema', '4. Use Cases (Problem Statements)'):
+        p = next(par for par in document.paragraphs if par.text == heading_text)
+        assert p.style.name == 'Heading 1'
+        assert p.alignment == WD_ALIGN_PARAGRAPH.LEFT
+        assert p.paragraph_format.line_spacing == 1.5
+        assert p.runs[0].font.name == 'Times New Roman'
+        assert p.runs[0].font.size.pt == 16
+        assert p.runs[0].bold is True
+
+    # Subheadings (Heading 2 & Heading 3): Times New Roman, 14 pt, Bold, Left, 1.5 spacing
+    for sub_text, expected_style in (
+        ('4.1 List available books', 'Heading 2'),
+        ('a. SQL Query', 'Heading 3'),
+        ('b. Screenshot / Output', 'Heading 3'),
+    ):
+        p = next(par for par in document.paragraphs if par.text == sub_text)
+        assert p.style.name == expected_style
+        assert p.alignment == WD_ALIGN_PARAGRAPH.LEFT
+        assert p.paragraph_format.line_spacing == 1.5
+        assert p.runs[0].font.name == 'Times New Roman'
+        assert p.runs[0].font.size.pt == 14
+        assert p.runs[0].bold is True
+
+    # Body paragraph: Times New Roman, 12 pt, Normal, Justify, 1.5 line spacing
+    body = next(par for par in document.paragraphs if par.text == context['report_sections']['introduction'])
+    assert body.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
+    assert body.paragraph_format.line_spacing == 1.5
+    assert body.runs[0].font.name == 'Times New Roman'
+    assert body.runs[0].font.size.pt == 12
+    assert body.runs[0].bold is False
+
+    # Sequential table & figure numbering + 10 pt normal centered Times New Roman captions
+    table_captions = [p for p in document.paragraphs if p.text.startswith('Table ') and p.text != 'Table of Contents']
+    figure_captions = [p for p in document.paragraphs if p.text.startswith('Figure ')]
+    assert len(table_captions) >= 4
+    assert len(figure_captions) >= 2
+    for idx, cap in enumerate(table_captions, 1):
+        assert cap.text.startswith(f'Table {idx}:')
+        assert cap.alignment == WD_ALIGN_PARAGRAPH.CENTER
+        assert cap.runs[0].font.name == 'Times New Roman'
+        assert cap.runs[0].font.size.pt == 10
+        assert cap.runs[0].bold is False
+        assert cap.runs[0].italic is False
+    for idx, cap in enumerate(figure_captions, 1):
+        assert cap.text.startswith(f'Figure {idx}:')
+        assert cap.alignment == WD_ALIGN_PARAGRAPH.CENTER
+        assert cap.runs[0].font.name == 'Times New Roman'
+        assert cap.runs[0].font.size.pt == 10
+        assert cap.runs[0].bold is False
+        assert cap.runs[0].italic is False

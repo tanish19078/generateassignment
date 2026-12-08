@@ -49,6 +49,7 @@ def _body(doc, text='', bold=False, align=WD_ALIGN_PARAGRAPH.JUSTIFY, spacing=1.
 def _heading(doc, text, level=1):
     paragraph = doc.add_paragraph(style=f'Heading {level}')
     paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    paragraph.paragraph_format.line_spacing = 1.5
     paragraph.paragraph_format.keep_with_next = True
     paragraph.paragraph_format.space_before = Pt(10 if level == 1 else 7)
     paragraph.paragraph_format.space_after = Pt(5)
@@ -95,7 +96,7 @@ def _caption(doc, text, size):
     paragraph.paragraph_format.line_spacing = 1
     paragraph.paragraph_format.space_after = Pt(6)
     paragraph.paragraph_format.keep_with_next = True
-    _set_run_font(paragraph.add_run(text), size)
+    _set_run_font(paragraph.add_run(text), size, bold=False, italic=False)
     return paragraph
 
 
@@ -293,28 +294,56 @@ def _configure_document(doc):
     section.page_height = Cm(29.7)
     section.top_margin = section.bottom_margin = section.left_margin = section.right_margin = Cm(2.54)
 
-    for style_name, size, bold in (('Normal', 12, False), ('Heading 1', 16, True), ('Heading 2', 14, True)):
+    for style_name, size, bold, align in (
+        ('Normal', 12, False, WD_ALIGN_PARAGRAPH.JUSTIFY),
+        ('List Bullet', 12, False, WD_ALIGN_PARAGRAPH.JUSTIFY),
+        ('Heading 1', 16, True, WD_ALIGN_PARAGRAPH.LEFT),
+        ('Heading 2', 14, True, WD_ALIGN_PARAGRAPH.LEFT),
+        ('Heading 3', 14, True, WD_ALIGN_PARAGRAPH.LEFT),
+    ):
         style = doc.styles[style_name]
         style.font.name = 'Times New Roman'
-        style._element.rPr.rFonts.set(qn('w:eastAsia'), 'Times New Roman')
+        style._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'), 'Times New Roman')
         style.font.size = Pt(size)
-        if bold:
-            style.font.bold = True
+        style.font.bold = bold
         style.font.color.rgb = RGBColor(0, 0, 0)
-    doc.styles['Normal'].paragraph_format.line_spacing = 1.5
-    doc.styles['Normal'].paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        style.paragraph_format.line_spacing = 1.5
+        style.paragraph_format.alignment = align
 
     footer = section.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _set_run_font(footer.add_run('Page '), 10)
     field = OxmlElement('w:fldSimple')
     field.set(qn('w:instr'), 'PAGE')
+    field_run = OxmlElement('w:r')
+    field_rpr = OxmlElement('w:rPr')
+    field_rfonts = OxmlElement('w:rFonts')
+    for attr in ('w:ascii', 'w:hAnsi', 'w:eastAsia'):
+        field_rfonts.set(qn(attr), 'Times New Roman')
+    field_sz = OxmlElement('w:sz')
+    field_sz.set(qn('w:val'), '20')
+    field_rpr.append(field_rfonts)
+    field_rpr.append(field_sz)
+    field_run.append(field_rpr)
+    field.append(field_run)
     footer._p.append(field)
 
     settings = doc.settings._element
     update_fields = OxmlElement('w:updateFields')
     update_fields.set(qn('w:val'), 'true')
     settings.append(update_fields)
+
+
+def _format_team_member(member):
+    name = member.get('name') or ''
+    roll = member.get('roll_number') or ''
+    section = member.get('class_section') or ''
+    line = name
+    if roll:
+        line = f'{line} ({roll})' if line else roll
+    if section:
+        line = f'{line} — {section}' if line else section
+    return line
 
 
 def _add_title_page(doc, report):
@@ -324,20 +353,42 @@ def _add_title_page(doc, report):
     paragraph = doc.add_paragraph()
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _set_run_font(paragraph.add_run(report['title'].upper()), 20, True)
+    subtitle = {
+        'dbms': 'DBMS PROJECT REPORT',
+        'frontend': 'FRONTEND PROJECT REPORT',
+    }.get(report.get('submode'), 'PROJECT REPORT')
     paragraph = doc.add_paragraph()
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _set_run_font(paragraph.add_run('PROJECT REPORT'), 16, True)
+    _set_run_font(paragraph.add_run(subtitle), 16, True)
     doc.add_paragraph('')
 
-    details = [
-        ('Submitted by', student.get('name')),
-        ('Roll Number', student.get('roll_number')),
-        ('Class / Section', student.get('class_section')),
-        ('Course', student.get('course')),
-        ('Department', student.get('department')),
-        ('Institution', student.get('institution')),
-        ('Academic Session', student.get('academic_session')),
-    ]
+    team_members = [m for m in (student.get('team_members') or []) if _format_team_member(m)]
+    if team_members:
+        heading_p = doc.add_paragraph()
+        heading_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _set_run_font(heading_p.add_run('Submitted by'), 12, True)
+        for member in team_members:
+            member_p = doc.add_paragraph()
+            member_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _set_run_font(member_p.add_run(_format_team_member(member)), 12)
+        details = [
+            ('Submitted to', student.get('submitted_to')),
+            ('Course', student.get('course')),
+            ('Department', student.get('department')),
+            ('Institution', student.get('institution')),
+            ('Academic Session', student.get('academic_session')),
+        ]
+    else:
+        details = [
+            ('Submitted by', student.get('name')),
+            ('Roll Number', student.get('roll_number')),
+            ('Class / Section', student.get('class_section')),
+            ('Submitted to', student.get('submitted_to')),
+            ('Course', student.get('course')),
+            ('Department', student.get('department')),
+            ('Institution', student.get('institution')),
+            ('Academic Session', student.get('academic_session')),
+        ]
     for label, value in details:
         if not value:
             continue
@@ -352,6 +403,7 @@ def _add_toc(doc):
     _heading(doc, 'Table of Contents', 1)
     paragraph = doc.add_paragraph()
     run = paragraph.add_run()
+    _set_run_font(run, 12)
     begin = OxmlElement('w:fldChar')
     begin.set(qn('w:fldCharType'), 'begin')
     instruction = OxmlElement('w:instrText')
@@ -574,11 +626,13 @@ def _add_dbms(doc, report, images, counters):
         if use_case['concepts_covered']:
             paragraph = doc.add_paragraph()
             paragraph.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            paragraph.paragraph_format.line_spacing = 1.5
+            paragraph.paragraph_format.space_after = Pt(6)
             _set_run_font(paragraph.add_run('Concepts Covered: '), 12, True)
             _set_run_font(paragraph.add_run(', '.join(use_case['concepts_covered'])), 12)
-        _heading(doc, 'SQL Query', 2)
+        _heading(doc, 'a. SQL Query', 3)
         _code(doc, use_case['sql'])
-        _heading(doc, 'Output / Result', 2)
+        _heading(doc, 'b. Screenshot / Output', 3)
         _body(doc, use_case['output_description'])
         _add_screenshot_or_note(
             doc, images, used, use_case['screenshot_filename'], use_case['title'], caption_size, counters,
