@@ -1544,9 +1544,21 @@ const PROJECT_REVIEW_SECTIONS = {
     ['1. Introduction', 'introduction'],
     ['2. E-R Diagram', 'erd_description'],
     ['3. Database Schema', 'schema_description'],
-    ['4. Use Cases', 'use_cases_introduction']
+    ['4. Use Cases (Problem Statements)', 'use_cases_introduction']
   ]
 };
+
+function renderProjectDbmsUseCases(report) {
+  const useCases = report.context?.dbms?.use_cases || [];
+  if (!useCases.length) return '';
+  return `<div class="project-dbms-usecases">${useCases.map((uc, index) => `
+    <div class="card" style="margin-top:0.75rem;padding:0.85rem 1rem;">
+      <p style="font-weight:650;margin-bottom:0.35rem;">4.${index + 1} ${escapeHtml(uc.title || 'Use Case')}</p>
+      ${uc.problem_statement ? `<p style="margin-bottom:0.5rem;">${escapeHtml(uc.problem_statement)}</p>` : ''}
+      ${uc.sql ? `<p class="helper" style="font-weight:600;margin-bottom:0.25rem;">a. SQL Query</p><pre class="code-block">${escapeHtml(uc.sql)}</pre>` : ''}
+      ${(uc.output_description || uc.screenshot_filename) ? `<p class="helper" style="font-weight:600;margin:0.5rem 0 0.25rem;">b. Screenshot / Output</p>${uc.output_description ? `<p>${escapeHtml(uc.output_description)}</p>` : ''}${uc.screenshot_filename ? `<p class="helper">Screenshot: ${escapeHtml(uc.screenshot_filename)}</p>` : ''}` : ''}
+    </div>`).join('')}</div>`;
+}
 
 function renderProjectReview() {
   const report = state.projectFile.report;
@@ -1562,6 +1574,7 @@ function renderProjectReview() {
   const definitions = PROJECT_REVIEW_SECTIONS[report.submode] || PROJECT_REVIEW_SECTIONS.dbms;
   const context = report.context;
   const source = report.generation?.source || 'supplied';
+  const teamMembers = (report.student?.team_members || context.student?.team_members || []).filter(m => m && (m.name || m.roll_number));
   const factSummary = report.submode === 'frontend'
     ? `${context.frontend.stack.length} technologies · ${context.frontend.pages.length} pages · ${context.project.results.length} results`
     : `${context.dbms.entities.length} entities · ${context.dbms.tables.length} tables · ${context.dbms.use_cases.length} use cases`;
@@ -1571,10 +1584,13 @@ function renderProjectReview() {
     <div class="card" style="margin-bottom:1rem;padding:1rem 1.25rem;">
       <div style="display:flex;justify-content:space-between;gap:1rem;align-items:flex-start;flex-wrap:wrap;">
         <div><p style="font-weight:650;">${escapeHtml(report.title)}</p><p class="helper">${escapeHtml(factSummary)}</p></div>
-        <div class="project-review-meta"><span class="badge badge-accent">${escapeHtml(report.submode)}</span><span class="badge badge-muted">${escapeHtml(source)}</span><span class="badge badge-muted">${state.projectFile.images.length} images</span></div>
+        <div class="project-review-meta"><span class="badge badge-accent">${escapeHtml(report.submode)}</span><span class="badge badge-muted">${escapeHtml(source)}</span><span class="badge badge-muted">${state.projectFile.images.length} images</span>${teamMembers.length ? `<span class="badge badge-muted">${teamMembers.length} team member${teamMembers.length === 1 ? '' : 's'}</span>` : ''}</div>
       </div>
     </div>` + definitions.map(([label, key], index) => {
       const isOpen = state.expandedExps.has(index);
+      const extraBody = key === 'erd_description'
+        ? renderProjectErd(report)
+        : (key === 'use_cases_introduction' && report.submode === 'dbms' ? renderProjectDbmsUseCases(report) : '');
       return `
         <div class="accordion-item project-review-section" id="proj-sec-${index}">
           <button type="button" class="accordion-header project-accordion-button" id="proj-btn-${index}" onclick="toggleProjectSection(${index})" aria-expanded="${isOpen}" aria-controls="proj-body-${index}">
@@ -1584,7 +1600,7 @@ function renderProjectReview() {
             <i aria-hidden="true" class="fas fa-chevron-down accordion-chevron ${isOpen ? 'open' : ''}" id="proj-chev-${index}"></i>
           </button>
           <div class="accordion-body ${isOpen ? 'open' : ''}" id="proj-body-${index}">
-            <div class="project-review-body">${key === 'erd_description' ? renderProjectErd(report) : ''}<p>${escapeHtml(key === 'erd_description' && !report.erd_diagrams?.length ? '' : report.report_sections[key])}</p></div>
+            <div class="project-review-body">${key === 'erd_description' ? extraBody : ''}<p>${escapeHtml(key === 'erd_description' && !report.erd_diagrams?.length ? '' : report.report_sections[key])}</p>${key === 'use_cases_introduction' ? extraBody : ''}</div>
           </div>
         </div>`;
     }).join('');

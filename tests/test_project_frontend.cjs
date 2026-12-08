@@ -290,15 +290,18 @@ context.normalized = normalized;
   // DBMS diagrams work for every report and never count as missing screenshots.
   const dbmsContext = {
     submode: 'dbms', project: { title: 'Library' },
+    student: { team_members: [{ name: 'Aarav', roll_number: '1' }, { name: 'Priya', roll_number: '2' }] },
     dbms: {
       entities: [{ name: 'Member <script>', attributes: [{ name: 'id', data_type: 'int', key: 'PK' }] }, { name: 'Book', attributes: [] }],
       relationships: [{ from_entity: 'Member <script>', to_entity: 'Book', cardinality: 'M:N', description: 'Borrowing <img onerror=alert(1)>' }],
-      tables: [{ name: 'members' }, { name: 'books' }], use_cases: [{ screenshot_filename: 'query.png' }],
+      tables: [{ name: 'members' }, { name: 'books' }],
+      use_cases: [{ title: 'List books <script>', problem_statement: 'Show books', sql: 'SELECT * FROM books WHERE x < 1;', output_description: 'Returns rows', screenshot_filename: 'query.png' }],
     },
     figures: [{ filename: 'erd.png', caption: 'Uploaded ERD', section: 'erd' }],
   };
   context.dbmsReport = {
     submode: 'dbms', title: 'Library', context: dbmsContext,
+    student: dbmsContext.student,
     report_sections: { introduction: 'Introduction', erd_description: 'A factual description.', schema_description: 'Schema', use_cases_introduction: 'Queries' },
     erd_diagrams: [{ caption: 'Generated E-R <diagram>', data_url: 'data:image/png;base64,YWJj' }],
   };
@@ -306,10 +309,15 @@ context.normalized = normalized;
   assert.deepEqual(Array.from(run('getMissingProjectImages()')), ['query.png']);
   assert.equal(node('downloadBtn').disabled, true);
   assert.ok(node('reviewAccordion').innerHTML.includes('class="project-erd-figure"'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('4. Use Cases (Problem Statements)'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('a. SQL Query'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('b. Screenshot / Output'));
+  assert.ok(node('reviewAccordion').innerHTML.includes('2 team members'));
   assert.ok(node('reviewAccordion').innerHTML.includes('&lt;diagram&gt;'));
   assert.ok(node('reviewAccordion').innerHTML.includes('&lt;img onerror='));
   assert.ok(!node('reviewAccordion').innerHTML.includes('<img onerror='));
   assert.ok(!node('reviewAccordion').innerHTML.includes('Member <script>'));
+  assert.ok(!node('reviewAccordion').innerHTML.includes('List books <script>'));
   run('state.projectFile.images=[{filename:"query.png", bytes:3}]; renderProjectExportImageStatus()');
   assert.equal(node('downloadBtn').disabled, false);
   assert.ok(node('projectExportImageStatus').textContent.includes('included automatically'));
