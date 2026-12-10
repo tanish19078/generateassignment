@@ -21,6 +21,7 @@ from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from PIL import Image, ImageDraw, ImageFont
+from fast_canvas import FastCanvas, Palette, get_atlas
 from cn import CATALOG as CN_CATALOG, build_experiment as build_cn_experiment, identify_experiment as identify_cn_experiment
 from cn.rendering import with_previews as cn_with_previews
 from cn.documents import build_cn_document, add_experiment as add_cn_experiment, canonical_experiment as canonical_cn_experiment
@@ -1052,7 +1053,7 @@ def api_project_download():
     if not isinstance(data, dict):
         raise ProjectContextError('No project report data was received for export.')
     submode = str(data.get('submode') or '').strip().lower()
-    report = canonicalize_project_report(data.get('report'), submode)
+    report = canonicalize_project_report(data.get('report'), submode, include_erd=False)
     output_filename = safe_project_filename(
         data.get('output_filename'),
         f"{report['title']}_{submode}_project_report.docx",
@@ -1498,8 +1499,10 @@ TERMINAL_FONT_CANDIDATES = (
     'LiberationMono-Regular.ttf',
 )
 
-# 256-entry RGB palette mapping grayscale alpha 0..255 onto terminal tint (201, 219, 213).
+# 256-entry RGB palette mapping grayscale alpha 0..255 onto terminal tint (201, 219, 213) for bitmap fallback.
 _TERMINAL_PALETTE = [c for i in range(256) for c in (i * 201 // 255, i * 219 // 255, i * 213 // 255)]
+_TERM_PALETTE = Palette()
+_TERM_PALETTE.add_ramp('term', (0, 0, 0), (201, 219, 213), 32)
 
 
 @lru_cache(maxsize=8)
@@ -1523,6 +1526,19 @@ def _render_terminal_png(output_text, img_width):
     lines = get_terminal_lines(output_text)
     line_height = font_size + 9
     height = (len(lines) * line_height) + (2 * padding)
+
+    if isinstance(font, ImageFont.FreeTypeFont):
+        cv = FastCanvas(img_width, height, _TERM_PALETTE, 0)
+        try:
+            atlas = get_atlas(font, _TERM_PALETTE, 'term')
+            buf, w, h = cv.buf, cv.width, cv.height
+            y = padding
+            for line in lines:
+                atlas.draw_text(buf, w, h, padding, y, line, anchor='lt')
+                y += line_height
+            return cv.to_png(compress_level=1)
+        finally:
+            cv.im.close()
 
     img = Image.new('L', (img_width, height), color=0)
     d = ImageDraw.Draw(img)
