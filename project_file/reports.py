@@ -948,7 +948,7 @@ def parse_generated_sections(text, requested_fields, context=None):
     return result
 
 
-def build_project_report(context, generated_sections=None, generated_fields=None):
+def build_project_report(context, generated_sections=None, generated_fields=None, include_erd=True):
     generated_sections = generated_sections or {}
     fields = REPORT_SECTION_FIELDS[context['submode']]
     merged = {}
@@ -979,12 +979,12 @@ def build_project_report(context, generated_sections=None, generated_fields=None
             'generated_fields': list(generated_fields),
         },
     }
-    if context['submode'] == 'dbms':
+    if context['submode'] == 'dbms' and include_erd:
         report['erd_diagrams'] = build_erd_figures(context['dbms'])
     return report
 
 
-def canonicalize_project_report(raw_report, expected_submode=None):
+def canonicalize_project_report(raw_report, expected_submode=None, include_erd=True):
     if not isinstance(raw_report, dict):
         raise ProjectContextError('report must be an object.')
     if raw_report.get('schema_version') != SCHEMA_VERSION:
@@ -1026,4 +1026,4 @@ def canonicalize_project_report(raw_report, expected_submode=None):
     generated_fields = [field for field in generated_fields if field in REPORT_SECTION_FIELDS[submode]]
     context = validation['normalized']
     context['report_sections'] = sections
-    return build_project_report(context, generated_fields=generated_fields)
+    return build_project_report(context, generated_fields=generated_fields, include_erd=include_erd)

@@ -179,7 +179,7 @@ def test_paginated_figures_cover_every_entity_and_relationship(dbms):
     assert {name for plan in plans for name in plan['entities']} == {entity['name'] for entity in dbms['entities']}
     ids = [item['id'] for plan in plans for item in plan['relationships']]
     assert len(ids) == len(set(ids)) == len(dbms['relationships'])
-    assert all(len(plan['relationships']) <= 4 for plan in plans)
+    assert all(len(plan['relationships']) <= 8 for plan in plans)
     figures = build_erd_figures(dbms)
     for figure in figures:
         with Image.open(io.BytesIO(image_bytes(figure))) as image:
@@ -187,6 +187,30 @@ def test_paginated_figures_cover_every_entity_and_relationship(dbms):
             assert image.size == (figure['width'], figure['height'])
             assert image.width * image.height < 2_000_000
             assert len(image.getcolors() or []) > 2
+
+
+def test_typical_schema_renders_as_single_unified_erd():
+    dbms = graph(
+        ['Member', 'Book', 'Loan', 'Author', 'Category'],
+        [
+            ('Member', 'Loan', '1:N'),
+            ('Book', 'Loan', '1:N'),
+            ('Author', 'Book', '1:N'),
+            ('Category', 'Book', '1:N'),
+            ('Member', 'Category', 'M:N'),
+            ('Author', 'Category', 'M:N'),
+        ],
+    )
+    figures = build_erd_figures(dbms)
+    assert len(figures) == 1
+    assert figures[0]['width'] == 1400
+    assert figures[0]['width'] * figures[0]['height'] < 2_000_000
+    assert set(figures[0]['entity_names']) == {'Member', 'Book', 'Loan', 'Author', 'Category'}
+    assert figures[0]['relationship_ids'] == ['R1', 'R2', 'R3', 'R4', 'R5', 'R6']
+    with Image.open(io.BytesIO(image_bytes(figures[0]))) as image:
+        assert image.format == 'PNG'
+        assert image.size == (figures[0]['width'], figures[0]['height'])
+    assert build_erd_figures(dbms) == figures
 
 
 def test_maximum_schema_diagrams_fit_a_serverless_response():
