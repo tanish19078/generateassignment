@@ -1,4 +1,5 @@
 """Sample-style CN report, with no cover page or fabricated observations."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import lru_cache
 import io
@@ -192,8 +193,14 @@ def build_cn_document(experiments, settings=None):
     settings = settings or {}
     doc = Document()
     configure_document(doc)
-    for i, raw in enumerate(experiments, 1):
-        add_experiment(doc, canonical_experiment(raw, settings.get('student')), i)
+    student = settings.get('student')
+    canonical = [canonical_experiment(raw, student) for raw in experiments]
+    fig_tasks = [(exp, fig) for exp in canonical for fig in exp['figures']]
+    if len(fig_tasks) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(fig_tasks))) as pool:
+            list(pool.map(lambda pair: render_figure(pair[0], pair[1]), fig_tasks))
+    for i, exp in enumerate(canonical, 1):
+        add_experiment(doc, exp, i)
     buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
